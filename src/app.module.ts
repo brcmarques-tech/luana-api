@@ -25,8 +25,9 @@ import { HealthController } from './health.controller';
         ssl: /render\.com|neon\.tech/.test(config.get('DATABASE_URL') ?? '')
           ? { rejectUnauthorized: false }
           : false,
-        // solta conexões paradas: o Neon grátis só dorme sem conexão aberta
-        extra: { idleTimeoutMillis: 10_000 },
+        // solta conexões paradas: o Neon grátis só dorme sem conexão aberta;
+        // conexão presa vira erro em 15 s e a fila do chat tenta de novo
+        extra: { idleTimeoutMillis: 10_000, connectionTimeoutMillis: 15_000 },
       }),
     }),
 
