@@ -1,13 +1,18 @@
-import { Injectable, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { IsNull, LessThan, LessThanOrEqual, Not, Repository } from 'typeorm';
+import { IsNull, LessThan, Not, Repository } from 'typeorm';
+import { randomUUID } from 'crypto';
 import { Message, MessageType } from './message.entity';
 import { ChatUser } from './chat-user.entity';
 import { CHAT_USERS, ChatUserId, otherUser } from './chat-auth';
 import { ChatStorage, extOf, validateMedia } from './chat-storage';
+import { ChatQueueService } from './chat-queue.service';
 
 export const MEDIA_TTL_DAYS = 7;
 const PAGE_MAX = 60;
+// mensagens recentes em memória: idempotência, status e reações sem ir no banco
+const RECENT_MAX = 1000;
+const RECENT_BOOT = 300;
 
 export interface SendInput {
   clientId: string;
@@ -29,37 +34,101 @@ export interface MediaInput {
   thumb?: string | null;
 }
 
+// `more`: ids que só o banco conhecia (mensagens antigas), chegam depois da gravação
+export interface StatusChange {
+  ids: string[];
+  at: Date;
+  more: Promise<string[]>;
+}
+
 const THUMB_MAX = 12 * 1024;
 const MEDIA_TYPES = ['image', 'video', 'audio'];
+const UUID_RE = /^[0-9a-f-]{36}$/i;
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
 @Injectable()
 export class ChatService implements OnModuleInit {
+  private readonly log = new Logger('ChatService');
+  // por id e por clientId; a ordem do Map é a de chegada (a mais antiga sai primeiro)
+  private readonly recent = new Map<string, Message>();
+  private readonly byClient = new Map<string, Message>();
+  // envio em andamento (mídia esperando o HEAD no storage) com o mesmo clientId
+  private readonly sending = new Map<string, Promise<{ message: Message; created: boolean }>>();
+  private lastTs = 0;
+  private warming: Promise<unknown> | null = null;
+
+  // reenvio de mensagem antiga descoberto só na gravação: o gateway manda a original
+  onReplaced: ((msg: Message) => void) | null = null;
+
   constructor(
     @InjectRepository(Message) private readonly messages: Repository<Message>,
     @InjectRepository(ChatUser) private readonly users: Repository<ChatUser>,
     private readonly storage: ChatStorage,
-  ) {}
+    private readonly queue: ChatQueueService,
+  ) {
+    queue.onInsertConflict = (m) => void this.reconcile(m);
+  }
 
-  // garante as duas linhas de usuário
+  // garante as duas linhas de usuário e carrega as mensagens recentes
   async onModuleInit() {
     for (const [id, u] of Object.entries(CHAT_USERS)) {
       if (!(await this.users.findOneBy({ id }))) {
         await this.users.save({ id, name: u.name, lastSeenAt: null });
       }
     }
+    const rows = await this.messages.find({ order: { createdAt: 'DESC' }, take: RECENT_BOOT });
+    for (const m of rows.reverse()) this.remember(m);
   }
 
-  getUser(id: ChatUserId) {
+  // acorda o Neon em segundo plano (alguém abriu o app); sem ping periódico
+  warmup() {
+    this.warming ??= this.messages
+      .query('SELECT 1')
+      .catch(() => undefined)
+      .finally(() => (this.warming = null));
+  }
+
+  private remember(m: Message) {
+    this.recent.delete(m.id);
+    this.recent.set(m.id, m);
+    this.byClient.set(m.clientId, m);
+    while (this.recent.size > RECENT_MAX) this.forget(this.recent.values().next().value);
+    return m;
+  }
+
+  private forget(m: Message) {
+    this.recent.delete(m.id);
+    if (this.byClient.get(m.clientId) === m) this.byClient.delete(m.clientId);
+  }
+
+  // memória primeiro; se não estiver, espera a fila e lê do banco
+  private async load(id: string) {
+    const hit = this.recent.get(id);
+    if (hit) return hit;
+    await this.queue.drain();
+    const row = await this.messages.findOneBy({ id });
+    if (!row) return null;
+    return this.recent.get(id) ?? this.remember(row);
+  }
+
+  // relógio da app estritamente crescente: rajada no mesmo ms não embaralha a ordem
+  private now() {
+    this.lastTs = Math.max(Date.now(), this.lastTs + 1);
+    return new Date(this.lastTs);
+  }
+
+  async getUser(id: ChatUserId) {
+    await this.queue.drain();
     return this.users.findOneBy({ id });
   }
 
-  touchLastSeen(id: ChatUserId) {
-    return this.users.update({ id }, { lastSeenAt: new Date() });
+  touchLastSeen(id: ChatUserId, at: Date) {
+    this.queue.run(`visto ${id}`, () => this.users.update({ id }, { lastSeenAt: at }));
   }
 
   // página de histórico: as `limit` mais recentes antes de `before`, em ordem cronológica
   async page(before: Date | null, limit = 40) {
+    await this.queue.drain();
     const take = Math.min(Math.max(limit, 1), PAGE_MAX);
     const rows = await this.messages.find({
       where: before ? { createdAt: LessThan(before) } : {},
@@ -69,11 +138,25 @@ export class ChatService implements OnModuleInit {
     return { messages: rows.reverse(), hasMore: rows.length === take };
   }
 
-  // idempotente pelo clientId: reenvio devolve a mesma mensagem
+  // idempotente pelo clientId: reenvio devolve a mesma mensagem. Não espera o banco
   async send(author: ChatUserId, input: SendInput, recipientOnline: boolean) {
-    const existing = await this.messages.findOneBy({ clientId: input.clientId });
-    if (existing) return { message: existing, created: false };
+    const clientId = input?.clientId;
+    if (typeof clientId !== 'string' || !clientId || clientId.length > 100) throw new Error('clientId inválido');
+    const known = this.byClient.get(clientId);
+    if (known) return { message: known, created: false };
+    const running = this.sending.get(clientId);
+    if (running) return running.then((r) => ({ message: r.message, created: false }));
 
+    const p = this.create(author, input, recipientOnline);
+    this.sending.set(clientId, p);
+    try {
+      return await p;
+    } finally {
+      this.sending.delete(clientId);
+    }
+  }
+
+  private async create(author: ChatUserId, input: SendInput, recipientOnline: boolean) {
     const type: MessageType = input.type ?? 'text';
     if (![...MEDIA_TYPES, 'text', 'location'].includes(type)) throw new Error('tipo inválido');
     const text = (input.text ?? '').trim();
@@ -83,22 +166,56 @@ export class ChatService implements OnModuleInit {
       throw new Error('localização inválida');
     }
 
+    // a mídia ainda confere o arquivo no storage (segurança); o INSERT vai pela fila igual
     const media = MEDIA_TYPES.includes(type) ? await this.checkMedia(author, type, input.media) : null;
 
-    const message = await this.messages.save(
-      this.messages.create({
-        clientId: input.clientId,
-        author,
-        type,
-        text: text || null,
-        replyToId: input.replyToId ?? null,
-        lat: type === 'location' ? input.lat : null,
-        lng: type === 'location' ? input.lng : null,
-        deliveredAt: recipientOnline ? new Date() : null,
-        ...(media ?? {}),
-      }),
-    );
+    const createdAt = this.now();
+    const message = this.messages.create({
+      id: randomUUID(),
+      clientId: input.clientId,
+      author,
+      type,
+      text: text || null,
+      // uuid inválido travaria a fila com erro de SQL
+      replyToId: typeof input.replyToId === 'string' && UUID_RE.test(input.replyToId) ? input.replyToId : null,
+      mediaKey: null,
+      mediaMime: null,
+      mediaSize: null,
+      mediaWidth: null,
+      mediaHeight: null,
+      mediaDuration: null,
+      mediaThumb: null,
+      mediaExpiresAt: null,
+      mediaExpired: false,
+      lat: type === 'location' ? input.lat : null,
+      lng: type === 'location' ? input.lng : null,
+      reactions: {},
+      createdAt,
+      deliveredAt: recipientOnline ? createdAt : null,
+      readAt: null,
+      deletedAt: null,
+      ...(media ?? {}),
+    });
+    this.remember(message);
+    this.queue.insert(message);
     return { message, created: true };
+  }
+
+  // o INSERT bateu num client_id que já estava no banco (reenvio de antes do restart)
+  private async reconcile(dup: Message) {
+    try {
+      const real = await this.messages.findOneBy({ clientId: dup.clientId });
+      if (!real) {
+        this.log.error(`insert ignorado sem linha no banco: ${dup.id} (clientId ${dup.clientId})`);
+        return;
+      }
+      this.forget(dup);
+      this.remember(real);
+      this.log.warn(`reenvio de mensagem antiga (clientId ${dup.clientId}): mantida a original ${real.id}`);
+      this.onReplaced?.(real);
+    } catch (e) {
+      this.log.error(`falha ao reconciliar ${dup.clientId}: ${(e as Error).message}`);
+    }
   }
 
   // confere a mídia já enviada pro storage e devolve as colunas a gravar
@@ -128,32 +245,36 @@ export class ChatService implements OnModuleInit {
   }
 
   findOne(id: string) {
-    return this.messages.findOneBy({ id });
+    return this.load(id);
   }
 
   // reação: emoji vazio/null remove a minha
   async react(user: ChatUserId, id: string, emoji: string | null | undefined) {
-    if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id)) return null;
-    const msg = await this.messages.findOneBy({ id, deletedAt: IsNull() });
-    if (!msg) return null;
+    if (typeof id !== 'string' || !UUID_RE.test(id)) return null;
     const value = typeof emoji === 'string' ? emoji.trim() : '';
     if (value.length > 16) return null;
+    const msg = await this.load(id);
+    if (!msg || msg.deletedAt) return null;
     const reactions = { ...(msg.reactions ?? {}) };
     if (value) reactions[user] = value;
     else delete reactions[user];
-    await this.messages.update({ id }, { reactions });
     msg.reactions = reactions;
+    this.queue.run(`reação ${id}`, () => this.messages.update({ id }, { reactions }));
     return msg;
   }
 
   // arquivo apagado do storage: a linha fica, com a miniatura
   async markMediaExpired(id: string) {
-    await this.messages.update({ id }, { mediaExpired: true });
-    return this.messages.findOneBy({ id });
+    const msg = await this.load(id);
+    if (!msg) return null;
+    msg.mediaExpired = true;
+    this.queue.run(`mídia expirada ${id}`, () => this.messages.update({ id }, { mediaExpired: true }));
+    return msg;
   }
 
   // soma das mídias que ainda estão no servidor
   async storageUsage() {
+    await this.queue.drain();
     const r = await this.messages
       .createQueryBuilder('m')
       .select('COALESCE(SUM(m.media_size), 0)', 'used')
@@ -164,10 +285,13 @@ export class ChatService implements OnModuleInit {
   }
 
   saveLocation(id: ChatUserId, lat: number, lng: number, accuracy: number | null, at: Date) {
-    return this.users.update({ id }, { lastLat: lat, lastLng: lng, lastAccuracy: accuracy, lastLocAt: at });
+    this.queue.run(`localização ${id}`, () =>
+      this.users.update({ id }, { lastLat: lat, lastLng: lng, lastAccuracy: accuracy, lastLocAt: at }),
+    );
   }
 
   async locations() {
+    await this.queue.drain();
     const rows = await this.users.find();
     const out: Record<string, { lat: number; lng: number; accuracy: number | null; at: Date } | null> = {};
     for (const id of Object.keys(CHAT_USERS)) {
@@ -179,47 +303,94 @@ export class ChatService implements OnModuleInit {
     return out;
   }
 
-  // quem acabou de conectar recebe tudo que estava pendente: marca como entregue
-  async markDelivered(recipient: ChatUserId) {
-    const now = new Date();
-    const pending = await this.messages.find({
-      select: { id: true },
-      where: { author: otherUser(recipient), deliveredAt: IsNull() },
+  // UPDATE … RETURNING id pela fila: devolve só os ids que a memória não tinha resolvido
+  private later(label: string, known: string[], sql: () => Promise<string[]>, apply: (m: Message) => boolean) {
+    return new Promise<string[]>((resolve) => {
+      this.queue.run(label, async () => {
+        const ids = await sql();
+        const seen = new Set(known);
+        resolve(
+          ids.filter((id) => {
+            if (seen.has(id)) return false;
+            const m = this.recent.get(id);
+            return !m || apply(m);
+          }),
+        );
+      });
     });
-    if (!pending.length) return [];
-    await this.messages.update({ author: otherUser(recipient), deliveredAt: IsNull() }, { deliveredAt: now });
-    return pending.map((m) => m.id);
+  }
+
+  // quem acabou de conectar recebe tudo que estava pendente: marca como entregue
+  markDelivered(recipient: ChatUserId): StatusChange {
+    const at = new Date();
+    const from = otherUser(recipient);
+    const apply = (m: Message) => (m.deliveredAt ? false : ((m.deliveredAt = at), true));
+    const ids: string[] = [];
+    for (const m of this.recent.values()) if (m.author === from && apply(m)) ids.push(m.id);
+    const more = this.later(
+      `entregue p/ ${recipient}`,
+      ids,
+      async () => {
+        const r = await this.messages
+          .createQueryBuilder()
+          .update(Message)
+          .set({ deliveredAt: at })
+          .where('author = :from AND delivered_at IS NULL', { from })
+          .returning('id')
+          .execute();
+        return (r.raw as { id: string }[]).map((x) => x.id);
+      },
+      apply,
+    );
+    return { ids, at, more };
   }
 
   // leu até a mensagem `upTo` (inclusive): marca como lidas as do outro
-  async markRead(reader: ChatUserId, upTo: Date) {
-    const now = new Date();
+  markRead(reader: ChatUserId, upTo: Date): StatusChange {
+    const at = new Date();
+    const from = otherUser(reader);
     // +1 ms: o banco guarda microssegundos e o JSON só leva milissegundos
-    const where = { author: otherUser(reader), readAt: IsNull(), createdAt: LessThanOrEqual(new Date(upTo.getTime() + 1)) };
-    const unread = await this.messages.find({ select: { id: true }, where });
-    if (!unread.length) return { ids: [], at: now };
-    await this.messages.update(where, { readAt: now, deliveredAt: now });
-    return { ids: unread.map((m) => m.id), at: now };
+    const limit = new Date(upTo.getTime() + 1);
+    const apply = (m: Message) => (m.readAt ? false : ((m.readAt = at), (m.deliveredAt = at), true));
+    const ids: string[] = [];
+    for (const m of this.recent.values()) if (m.author === from && m.createdAt <= limit && apply(m)) ids.push(m.id);
+    const more = this.later(
+      `lido por ${reader}`,
+      ids,
+      async () => {
+        const r = await this.messages
+          .createQueryBuilder()
+          .update(Message)
+          .set({ readAt: at, deliveredAt: at })
+          .where('author = :from AND read_at IS NULL AND created_at <= :limit', { from, limit })
+          .returning('id')
+          .execute();
+        return (r.raw as { id: string }[]).map((x) => x.id);
+      },
+      apply,
+    );
+    return { ids, at, more };
   }
 
   // apagar pra todos: só quem enviou
   async remove(author: ChatUserId, id: string) {
-    const msg = await this.messages.findOneBy({ id, author, deletedAt: IsNull() });
-    if (!msg) return null;
-    msg.deletedAt = new Date();
-    msg.text = null;
-    msg.lat = null;
-    msg.lng = null;
-    msg.mediaThumb = null;
-    return this.messages.save(msg);
+    if (typeof id !== 'string' || !UUID_RE.test(id)) return null;
+    const msg = await this.load(id);
+    if (!msg || msg.author !== author || msg.deletedAt) return null;
+    const patch = { deletedAt: new Date(), text: null, lat: null, lng: null, mediaThumb: null };
+    Object.assign(msg, patch);
+    this.queue.run(`apagar ${id}`, () => this.messages.update({ id }, patch));
+    return msg;
   }
 
-  countUnread(reader: ChatUserId) {
+  async countUnread(reader: ChatUserId) {
+    await this.queue.drain();
     return this.messages.count({ where: { author: otherUser(reader), readAt: IsNull(), deletedAt: IsNull() } });
   }
 
   // mídia com prazo vencido e ainda não marcada (usado pela limpeza)
-  findExpiredMedia(now = new Date()) {
+  async findExpiredMedia(now = new Date()) {
+    await this.queue.drain();
     return this.messages.find({
       where: { mediaExpired: false, mediaKey: Not(IsNull()), mediaExpiresAt: LessThan(now) },
       take: 200,

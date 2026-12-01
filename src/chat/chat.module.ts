@@ -13,10 +13,12 @@ import { ChatAvatarController } from './chat-avatar.controller';
 import { ChatStorage } from './chat-storage';
 import { ChatPushService } from './chat-push.service';
 import { ChatCleanupService } from './chat-cleanup.service';
+import { ChatQueueService } from './chat-queue.service';
 
 @Module({
   imports: [ScheduleModule.forRoot(), TypeOrmModule.forFeature([Message, ChatUser, PushSub])],
-  providers: [ChatService, ChatGateway, ChatStorage, ChatPushService, ChatCleanupService],
+  providers: [ChatQueueService, ChatService, ChatGateway, ChatStorage, ChatPushService, ChatCleanupService],
   controllers: [ChatController, ChatMediaController, ChatLoginController, ChatAvatarController],
+  exports: [ChatStorage, ChatGateway],
 })
 export class ChatModule {}

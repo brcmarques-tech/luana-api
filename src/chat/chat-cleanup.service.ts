@@ -36,7 +36,7 @@ export class ChatCleanupService implements OnApplicationBootstrap {
           try {
             await this.storage.remove(msg.mediaKey);
             const updated = await this.chat.markMediaExpired(msg.id);
-            this.gateway.broadcastMessage(msg.author as ChatUserId, updated);
+            if (updated) this.gateway.broadcastMessage(msg.author as ChatUserId, updated);
             done++;
           } catch (e) {
             this.log.warn(`não consegui apagar ${msg.mediaKey}: ${(e as Error).message}`);

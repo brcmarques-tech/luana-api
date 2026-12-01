@@ -8,7 +8,7 @@ import {
   WebSocketServer,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { ChatService, SendInput } from './chat.service';
+import { ChatService, SendInput, StatusChange } from './chat.service';
 import { ChatUserId, otherUser, userFromToken } from './chat-auth';
 import { ChatPushService } from './chat-push.service';
 import { ChatStorage } from './chat-storage';
@@ -41,7 +41,10 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     private readonly chat: ChatService,
     private readonly push: ChatPushService,
     private readonly storage: ChatStorage,
-  ) {}
+  ) {
+    // reenvio de mensagem que já estava no banco: os dois recebem a original (casa pelo clientId)
+    chat.onReplaced = (m) => this.broadcastMessage(m.author as ChatUserId, m);
+  }
 
   isOnline(id: ChatUserId) {
     return (this.online.get(id)?.size ?? 0) > 0;
@@ -60,6 +63,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     }
     socket.data.user = user;
     socket.join(room(user));
+    // abriu o app: acorda o banco agora, sem segurar o handshake
+    this.chat.warmup();
 
     const wasOnline = this.isOnline(user);
     if (!this.online.has(user)) this.online.set(user, new Set());
@@ -68,10 +73,15 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     if (!wasOnline) this.emitTo(otherUser(user), 'presence', { user, online: true });
 
     // o que chegou enquanto estava fora vira "entregue" (✓✓ cinza pra quem mandou)
-    const delivered = await this.chat.markDelivered(user);
-    if (delivered.length) {
-      this.emitTo(otherUser(user), 'message:status', { ids: delivered, deliveredAt: new Date() });
-    }
+    this.emitStatus(otherUser(user), this.chat.markDelivered(user), (ids, at) => ({ ids, deliveredAt: at }));
+  }
+
+  // status resolvido em memória sai na hora; o que só o banco sabia sai quando ele responder
+  private emitStatus(to: ChatUserId, change: StatusChange, payload: (ids: string[], at: Date) => object) {
+    if (change.ids.length) this.emitTo(to, 'message:status', payload(change.ids, change.at));
+    void change.more.then((ids) => {
+      if (ids.length) this.emitTo(to, 'message:status', payload(ids, change.at));
+    });
   }
 
   async handleDisconnect(socket: Socket) {
@@ -80,8 +90,9 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     const set = this.online.get(user);
     set?.delete(socket.id);
     if (!this.isOnline(user)) {
-      await this.chat.touchLastSeen(user);
-      this.emitTo(otherUser(user), 'presence', { user, online: false, lastSeenAt: new Date() });
+      const at = new Date();
+      this.chat.touchLastSeen(user, at);
+      this.emitTo(otherUser(user), 'presence', { user, online: false, lastSeenAt: at });
     }
   }
 
@@ -98,13 +109,16 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('message:send')
   async onSend(@ConnectedSocket() socket: Socket, @MessageBody() body: SendInput) {
     const user = this.userOf(socket);
+    const t0 = performance.now();
     try {
+      // o banco fica fora do caminho: a gravação vai pela fila (ChatQueueService)
       const { message, created } = await this.chat.send(user, body, this.isOnline(otherUser(user)));
       if (created) {
         this.broadcastMessage(user, message);
         // push sempre; o service worker decide se mostra. Nunca segura o envio
         void this.push.notify(otherUser(user), message);
       }
+      this.log.debug(`message:send ${message.type}${created ? '' : ' (repetida)'} ack em ${(performance.now() - t0).toFixed(1)} ms`);
       return { ok: true, message };
     } catch (e) {
       return { ok: false, error: (e as Error).message };
@@ -116,8 +130,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     const user = this.userOf(socket);
     const upTo = new Date(body?.upTo);
     if (Number.isNaN(upTo.getTime())) return { ok: false };
-    const { ids, at } = await this.chat.markRead(user, upTo);
-    if (ids.length) this.emitTo(otherUser(user), 'message:status', { ids, readAt: at, deliveredAt: at });
+    this.emitStatus(otherUser(user), this.chat.markRead(user, upTo), (ids, at) => ({ ids, readAt: at, deliveredAt: at }));
     return { ok: true };
   }
 
@@ -126,18 +139,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     const user = this.userOf(socket);
     const msg = await this.chat.remove(user, body?.id);
     if (!msg) return { ok: false };
-    let out = msg;
-    // apagou pra todos: o arquivo sai do storage na hora
-    if (msg.mediaKey && !msg.mediaExpired) {
-      try {
-        await this.storage.remove(msg.mediaKey);
-        out = await this.chat.markMediaExpired(msg.id);
-      } catch (e) {
-        this.log.warn(`falha ao apagar mídia ${msg.mediaKey}: ${(e as Error).message}`);
-      }
-    }
-    this.broadcastMessage(user, out);
+    this.broadcastMessage(user, msg);
+    // apagou pra todos: o arquivo sai do storage logo em seguida, fora do caminho do ack
+    if (msg.mediaKey && !msg.mediaExpired) void this.dropMedia(user, msg.id, msg.mediaKey);
     return { ok: true };
+  }
+
+  private async dropMedia(user: ChatUserId, id: string, key: string) {
+    try {
+      await this.storage.remove(key);
+      const out = await this.chat.markMediaExpired(id);
+      if (out) this.broadcastMessage(user, out);
+    } catch (e) {
+      this.log.warn(`falha ao apagar mídia ${key}: ${(e as Error).message}`);
+    }
   }
 
   @SubscribeMessage('message:react')
@@ -164,8 +179,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     if (now - (this.lastLocation.get(user) ?? 0) < LOCATION_MIN_INTERVAL_MS) return { ok: false, error: 'rápido demais' };
     this.lastLocation.set(user, now);
     const at = new Date(now);
-    await this.chat.saveLocation(user, lat, lng, accuracy, at);
     this.emitTo(otherUser(user), 'location:update', { user, lat, lng, accuracy, at });
+    this.chat.saveLocation(user, lat, lng, accuracy, at);
     return { ok: true };
   }
 

@@ -17,6 +17,9 @@ async function bootstrap() {
     methods: ['GET', 'POST', 'PUT', 'DELETE'],
   });
 
+  // SIGTERM do Render: a fila do chat grava o que falta antes de desligar
+  app.enableShutdownHooks();
+
   const port = process.env.PORT ?? 3003;
   await app.listen(port);
   console.log(`luana-api rodando na porta ${port}`);
