@@ -2,6 +2,7 @@ import { Controller, Get, Query, Req, UseGuards } from '@nestjs/common';
 import { ChatAuthGuard, ChatUserId, otherUser } from './chat-auth';
 import { ChatService, MEDIA_TTL_DAYS } from './chat.service';
 import { ChatGateway } from './chat.gateway';
+import { avatarVersion } from './chat-avatar.controller';
 
 @Controller('chat')
 @UseGuards(ChatAuthGuard)
@@ -15,15 +16,17 @@ export class ChatController {
   @Get('me')
   async me(@Req() req) {
     const me: ChatUserId = req.chatUser;
-    const other = await this.chat.getUser(otherUser(me));
+    const [mine, other] = await Promise.all([this.chat.getUser(me), this.chat.getUser(otherUser(me))]);
     return {
       me,
+      myAvatarVersion: avatarVersion(mine),
       mediaTtlDays: MEDIA_TTL_DAYS,
       other: {
         id: other.id,
         name: other.name,
         online: this.gateway.isOnline(other.id as ChatUserId),
         lastSeenAt: other.lastSeenAt,
+        avatarVersion: avatarVersion(other),
       },
     };
   }

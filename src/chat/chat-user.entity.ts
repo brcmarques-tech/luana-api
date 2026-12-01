@@ -25,4 +25,12 @@ export class ChatUser {
 
   @Column({ name: 'last_loc_at', type: 'timestamptz', nullable: true })
   lastLocAt: Date | null;
+
+  // ===== foto de perfil (fica no storage em avatar/, não expira) =====
+
+  @Column({ name: 'avatar_key', type: 'varchar', nullable: true })
+  avatarKey: string | null;
+
+  @Column({ name: 'avatar_at', type: 'timestamptz', nullable: true })
+  avatarAt: Date | null;
 }

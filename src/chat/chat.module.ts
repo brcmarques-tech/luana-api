@@ -8,6 +8,8 @@ import { ChatService } from './chat.service';
 import { ChatGateway } from './chat.gateway';
 import { ChatController } from './chat.controller';
 import { ChatMediaController } from './chat-media.controller';
+import { ChatLoginController } from './chat-login.controller';
+import { ChatAvatarController } from './chat-avatar.controller';
 import { ChatStorage } from './chat-storage';
 import { ChatPushService } from './chat-push.service';
 import { ChatCleanupService } from './chat-cleanup.service';
@@ -15,6 +17,6 @@ import { ChatCleanupService } from './chat-cleanup.service';
 @Module({
   imports: [ScheduleModule.forRoot(), TypeOrmModule.forFeature([Message, ChatUser, PushSub])],
   providers: [ChatService, ChatGateway, ChatStorage, ChatPushService, ChatCleanupService],
-  controllers: [ChatController, ChatMediaController],
+  controllers: [ChatController, ChatMediaController, ChatLoginController, ChatAvatarController],
 })
 export class ChatModule {}
