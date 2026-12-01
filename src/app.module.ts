@@ -9,6 +9,7 @@ import { ConstellationModule } from './constellation/constellation.module';
 import { ContentModule } from './content/content.module';
 import { ChatModule } from './chat/chat.module';
 import { BooksModule } from './books/books.module';
+import { CallsModule } from './calls/calls.module';
 import { HealthController } from './health.controller';
 
 @Module({
@@ -42,6 +43,7 @@ import { HealthController } from './health.controller';
     ContentModule,
     ChatModule,
     BooksModule,
+    CallsModule,
   ],
   controllers: [HealthController],
 })
