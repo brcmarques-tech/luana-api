@@ -31,6 +31,17 @@ export const fold = (s: string) =>
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 
+// as APIs às vezes repetem o autor ("Itamar Vieira Junior" duas vezes)
+const uniqAuthors = (list: string[]) => {
+  const seen = new Set<string>();
+  return list.filter((a) => {
+    const k = fold(a);
+    if (!k || seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+};
+
 // título + sobrenome do 1º autor: "dom casmurro|assis"
 export const matchKeyOf = (title: string, authors: string[]) => {
   const author = fold(authors?.[0] ?? '').split(' ').pop() ?? '';
@@ -154,7 +165,7 @@ export class BookSearchService {
         return {
           title,
           subtitle: cut(v.subtitle, 300),
-          authors: (v.authors ?? []).map((a: string) => cut(a, 120)).filter(Boolean).slice(0, 10),
+          authors: uniqAuthors((v.authors ?? []).map((a: string) => cut(a, 120))).slice(0, 10),
           coverUrl: cover && cover.length <= 500 ? cover : null,
           pages: v.pageCount > 0 ? v.pageCount : null,
           isbn13,
@@ -194,7 +205,7 @@ export class BookSearchService {
         return {
           title: (pt && cut(ed.title, 300)) || title,
           subtitle: pt ? null : cut(d.subtitle, 300),
-          authors: (d.author_name ?? []).map((a: string) => cut(a, 120)).filter(Boolean).slice(0, 10),
+          authors: uniqAuthors((d.author_name ?? []).map((a: string) => cut(a, 120))).slice(0, 10),
           coverUrl: cover ? `https://covers.openlibrary.org/b/id/${cover}-L.jpg` : null,
           pages: d.number_of_pages_median > 0 ? d.number_of_pages_median : null,
           // busca por ISBN: o que foi pedido é o certo
