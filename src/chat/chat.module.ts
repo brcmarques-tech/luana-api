@@ -36,6 +36,6 @@ import { ChatUploadsService } from './chat-uploads.service';
     ChatUploadsService,
   ],
   controllers: [ChatController, ChatMediaController, ChatLoginController, ChatAvatarController],
-  exports: [ChatStorage, ChatGateway, ChatPushService, ChatUploadsService],
+  exports: [ChatService, ChatStorage, ChatGateway, ChatPushService, ChatUploadsService],
 })
 export class ChatModule {}
