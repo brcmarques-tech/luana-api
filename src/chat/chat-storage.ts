@@ -61,8 +61,8 @@ export const mediaKeyFor = (author: ChatUserId, clientId: string, mime: string) 
 const CLIENT_ID_RE = /^[A-Za-z0-9_-]{6,80}$/;
 export const validClientId = (id: unknown): id is string => typeof id === 'string' && CLIENT_ID_RE.test(id);
 
-// chat/ = mídia (some em 7 dias) · avatar/ = foto de perfil (fica)
-const KEY_RE = /^(chat|avatar)\/(bruno|luana)\/[A-Za-z0-9_-]{6,80}\.[a-z0-9]{2,5}$/;
+// chat/ = mídia (some em 7 dias) · avatar/ = foto de perfil (fica) · books/ = foto de trecho (fica)
+const KEY_RE = /^(chat|avatar|books)\/(bruno|luana)\/[A-Za-z0-9_-]{6,80}\.[a-z0-9]{2,5}$/;
 
 @Injectable()
 export class ChatStorage {
