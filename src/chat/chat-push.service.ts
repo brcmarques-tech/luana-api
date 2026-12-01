@@ -1,0 +1,82 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import * as webpush from 'web-push';
+import { CHAT_USERS, ChatUserId } from './chat-auth';
+import { PushSub } from './push-sub.entity';
+import { Message } from './message.entity';
+
+const BODY_BY_TYPE: Record<string, string> = {
+  image: '📷 Foto',
+  video: '🎥 Vídeo',
+  audio: '🎤 Áudio',
+  location: '📍 Localização',
+};
+
+@Injectable()
+export class ChatPushService {
+  private readonly log = new Logger('ChatPush');
+  readonly publicKey: string;
+
+  constructor(@InjectRepository(PushSub) private readonly subs: Repository<PushSub>) {
+    let pub = process.env.VAPID_PUBLIC_KEY;
+    let priv = process.env.VAPID_PRIVATE_KEY;
+    if (!pub || !priv) {
+      // dev: par novo a cada boot (inscrições antigas param de valer)
+      const keys = webpush.generateVAPIDKeys();
+      pub = keys.publicKey;
+      priv = keys.privateKey;
+      this.log.warn('VAPID_PUBLIC_KEY/VAPID_PRIVATE_KEY ausentes: gerei um par temporário (defina no ambiente em produção)');
+    }
+    webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:admin@bcmtech.com.br', pub, priv);
+    this.publicKey = pub;
+  }
+
+  async subscribe(user: ChatUserId, body: any) {
+    const endpoint = body?.endpoint;
+    const keys = body?.keys;
+    if (typeof endpoint !== 'string' || !/^https:\/\//.test(endpoint) || !keys?.p256dh || !keys?.auth) {
+      return false;
+    }
+    await this.subs.upsert(
+      { endpoint, user, keys: { p256dh: String(keys.p256dh), auth: String(keys.auth) } },
+      ['endpoint'],
+    );
+    return true;
+  }
+
+  async unsubscribe(endpoint: string) {
+    if (typeof endpoint === 'string') await this.subs.delete({ endpoint });
+  }
+
+  // manda pra todos os aparelhos do destinatário; nunca lança
+  async notify(to: ChatUserId, msg: Message) {
+    try {
+      const subs = await this.subs.findBy({ user: to });
+      if (!subs.length) return;
+      const text = (msg.text ?? '').trim();
+      const body = msg.type === 'text' ? text.slice(0, 140) : text ? `${BODY_BY_TYPE[msg.type]}: ${text.slice(0, 120)}` : BODY_BY_TYPE[msg.type];
+      const payload = JSON.stringify({
+        title: CHAT_USERS[msg.author as ChatUserId]?.name ?? 'Chat',
+        body: body || 'Nova mensagem',
+        tag: 'chat',
+        url: '/chat/',
+      });
+      await Promise.all(
+        subs.map((s) =>
+          webpush
+            .sendNotification({ endpoint: s.endpoint, keys: s.keys }, payload, { TTL: 24 * 3600 })
+            .catch(async (e) => {
+              if (e?.statusCode === 404 || e?.statusCode === 410) {
+                await this.subs.delete({ endpoint: s.endpoint });
+              } else {
+                this.log.warn(`push falhou (${e?.statusCode ?? e?.message})`);
+              }
+            }),
+        ),
+      );
+    } catch (e) {
+      this.log.warn(`push falhou: ${(e as Error).message}`);
+    }
+  }
+}

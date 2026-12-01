@@ -7,6 +7,8 @@ import { SessionModule } from './session/session.module';
 import { AssetsModule } from './assets/assets.module';
 import { ConstellationModule } from './constellation/constellation.module';
 import { ContentModule } from './content/content.module';
+import { ChatModule } from './chat/chat.module';
+import { HealthController } from './health.controller';
 
 @Module({
   imports: [
@@ -19,9 +21,11 @@ import { ContentModule } from './content/content.module';
         url: config.get('DATABASE_URL'),
         entities: [join(__dirname, '**', '*.entity.{ts,js}')],
         synchronize: true,
-        ssl: config.get('DATABASE_URL')?.includes('render.com')
+        ssl: /render\.com|neon\.tech/.test(config.get('DATABASE_URL') ?? '')
           ? { rejectUnauthorized: false }
           : false,
+        // solta conexões paradas: o Neon grátis só dorme sem conexão aberta
+        extra: { idleTimeoutMillis: 10_000 },
       }),
     }),
 
@@ -34,6 +38,8 @@ import { ContentModule } from './content/content.module';
     AssetsModule,
     ConstellationModule,
     ContentModule,
+    ChatModule,
   ],
+  controllers: [HealthController],
 })
 export class AppModule {}
