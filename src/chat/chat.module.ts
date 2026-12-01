@@ -14,11 +14,28 @@ import { ChatStorage } from './chat-storage';
 import { ChatPushService } from './chat-push.service';
 import { ChatCleanupService } from './chat-cleanup.service';
 import { ChatQueueService } from './chat-queue.service';
+import { ChatDevice } from './chat-device.entity';
+import { ChatLoginAttempt } from './chat-login-attempt.entity';
+import { PendingUpload } from './pending-upload.entity';
+import { ChatDevicesService } from './chat-devices.service';
+import { ChatUploadsService } from './chat-uploads.service';
 
 @Module({
-  imports: [ScheduleModule.forRoot(), TypeOrmModule.forFeature([Message, ChatUser, PushSub])],
-  providers: [ChatQueueService, ChatService, ChatGateway, ChatStorage, ChatPushService, ChatCleanupService],
+  imports: [
+    ScheduleModule.forRoot(),
+    TypeOrmModule.forFeature([Message, ChatUser, PushSub, ChatDevice, ChatLoginAttempt, PendingUpload]),
+  ],
+  providers: [
+    ChatQueueService,
+    ChatService,
+    ChatGateway,
+    ChatStorage,
+    ChatPushService,
+    ChatCleanupService,
+    ChatDevicesService,
+    ChatUploadsService,
+  ],
   controllers: [ChatController, ChatMediaController, ChatLoginController, ChatAvatarController],
-  exports: [ChatStorage, ChatGateway],
+  exports: [ChatStorage, ChatGateway, ChatUploadsService],
 })
 export class ChatModule {}

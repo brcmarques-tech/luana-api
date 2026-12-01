@@ -3,14 +3,16 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, LessThan, Repository } from 'typeorm';
 import { CHAT_USERS, ChatUserId, otherUser } from '../chat/chat-auth';
 import { ChatGateway } from '../chat/chat.gateway';
-import { ChatStorage } from '../chat/chat-storage';
+import { ChatStorage, validClientId } from '../chat/chat-storage';
+import { ChatUploadsService } from '../chat/chat-uploads.service';
+import { reacaoValida, semNulo } from '../chat/texto';
 import { Book } from './book.entity';
 import { BookEntry, SHELF_STATUSES, ShelfStatus } from './book-entry.entity';
 import { BookSession } from './book-session.entity';
 import { BookNote, NOTE_KINDS } from './book-note.entity';
 import { BookNoteComment } from './book-note-comment.entity';
 import { BookGoal } from './book-goal.entity';
-import { FoundBook, asIsbn13, matchKeyOf } from './book-search.service';
+import { FoundBook, asIsbn13, hasTitleKey, matchKeyOf, plainText } from './book-search.service';
 
 const USERS = Object.keys(CHAT_USERS) as ChatUserId[];
 const TZ = 'America/Sao_Paulo';
@@ -48,7 +50,7 @@ const optDate = (v: unknown, field: string): Date | null => {
 const optText = (v: unknown, max: number, field: string): string | null => {
   if (v == null) return null;
   if (typeof v !== 'string') throw bad(`${field} inválido`);
-  const t = v.trim();
+  const t = semNulo(v).trim();
   if (t.length > max) throw bad(`${field} grande demais: máximo ${max} caracteres`);
   return t || null;
 };
@@ -100,6 +102,7 @@ export class BooksService {
     private readonly db: DataSource,
     private readonly storage: ChatStorage,
     private readonly gateway: ChatGateway,
+    private readonly uploads: ChatUploadsService,
   ) {}
 
   // avisa os dois depois da resposta (não segura a requisição)
@@ -123,11 +126,13 @@ export class BooksService {
     const isbns = found.map((f) => f.isbn13).filter(Boolean);
     const ols = found.map((f) => f.openLibraryKey).filter(Boolean);
     const gids = found.map((f) => f.googleId).filter(Boolean);
-    const mks = found.map((f) => matchKeyOf(f.title, f.authors));
+    // título sem chave (só japonês/cirílico/emoji): não casa por título+autor
+    const mks = found.map((f) => (hasTitleKey(f.title) ? matchKeyOf(f.title, f.authors) : null));
+    const keys = mks.filter(Boolean);
     const qb = this.books
       .createQueryBuilder('b')
       .select(['b.id', 'b.isbn13', 'b.openLibraryKey', 'b.googleId', 'b.matchKey'])
-      .where('b.match_key IN (:...mks)', { mks });
+      .where(keys.length ? 'b.match_key IN (:...keys)' : 'false', { keys });
     if (isbns.length) qb.orWhere('b.isbn13 IN (:...isbns)', { isbns });
     if (ols.length) qb.orWhere('b.open_library_key IN (:...ols)', { ols });
     if (gids.length) qb.orWhere('b.google_id IN (:...gids)', { gids });
@@ -135,7 +140,7 @@ export class BooksService {
     return found.map((f, i) => {
       const r =
         rows.find((b) => (f.isbn13 && b.isbn13 === f.isbn13) || (f.openLibraryKey && b.openLibraryKey === f.openLibraryKey) || (f.googleId && b.googleId === f.googleId)) ??
-        rows.find((b) => b.matchKey === mks[i]);
+        (mks[i] ? rows.find((b) => b.matchKey === mks[i]) : undefined);
       return r?.id ?? null;
     });
   }
@@ -145,8 +150,8 @@ export class BooksService {
     if (!title) throw bad('O livro precisa de título');
     if (body?.authors != null && !Array.isArray(body.authors)) throw bad('authors precisa ser uma lista');
     const authors = ((body?.authors ?? []) as unknown[])
-      .filter((a) => typeof a === 'string' && a.trim())
-      .map((a: string) => a.trim().slice(0, 120))
+      .filter((a) => typeof a === 'string' && semNulo(a).trim())
+      .map((a: string) => semNulo(a).trim().slice(0, 120))
       .slice(0, 10);
     const cover = optText(body?.coverUrl, 500, 'coverUrl');
     if (cover && !/^https:\/\//.test(cover)) throw bad('A capa precisa ser um link https');
@@ -167,7 +172,7 @@ export class BooksService {
       isbn13,
       publisher: optText(body?.publisher, 200, 'Editora'),
       year: optInt(body?.year, 'Ano', -3000, 3000),
-      description: typeof body?.description === 'string' ? body.description.trim().slice(0, 5000) || null : null,
+      description: typeof body?.description === 'string' ? plainText(body.description).slice(0, 5000) || null : null,
       language: optText(body?.language, 10, 'Idioma'),
       openLibraryKey: olKey,
       googleId,
@@ -193,14 +198,16 @@ export class BooksService {
 
   // mesmo livro já no catálogo? isbn / Open Library / Google; por último título+autor
   private async findSame(d: Partial<Book>): Promise<Book | null> {
-    const qb = this.books.createQueryBuilder('b').where('b.match_key = :mk', { mk: d.matchKey });
+    const byTitle = hasTitleKey(d.title);
+    if (!byTitle && !d.isbn13 && !d.openLibraryKey && !d.googleId) return null;
+    const qb = this.books.createQueryBuilder('b').where(byTitle ? 'b.match_key = :mk' : 'false', { mk: d.matchKey });
     if (d.isbn13) qb.orWhere('b.isbn13 = :isbn', { isbn: d.isbn13 });
     if (d.openLibraryKey) qb.orWhere('b.open_library_key = :ol', { ol: d.openLibraryKey });
     if (d.googleId) qb.orWhere('b.google_id = :gid', { gid: d.googleId });
     const rows = await qb.limit(5).getMany();
     return (
       rows.find((b) => (d.isbn13 && b.isbn13 === d.isbn13) || (d.openLibraryKey && b.openLibraryKey === d.openLibraryKey) || (d.googleId && b.googleId === d.googleId)) ??
-      rows[0] ??
+      (byTitle ? rows.find((b) => b.matchKey === d.matchKey) : undefined) ??
       null
     );
   }
@@ -416,7 +423,7 @@ export class BooksService {
 
   async addNote(user: ChatUserId, bookId: string, body: any) {
     const clientId = body?.clientId;
-    if (typeof clientId !== 'string' || !/^[A-Za-z0-9_-]{6,80}$/.test(clientId)) throw bad('clientId inválido');
+    if (!validClientId(clientId)) throw bad('clientId inválido');
 
     // reenvio: devolve a nota que já existe
     const [dup, exists] = await Promise.all([
@@ -439,6 +446,8 @@ export class BooksService {
 
     if (photoKey != null) {
       if (!this.storage.validKey(photoKey) || !photoKey.startsWith(`books/${user}/`)) throw bad('Foto inválida');
+      // uma foto = uma nota (nada de apontar pra foto de outra nota)
+      if (await this.notes.exist({ where: { photoKey } })) throw bad('Essa foto já está em outra nota; manda a foto de novo');
       const size = await this.storage.size(photoKey);
       if (size == null) throw bad('A foto não terminou de subir');
       if (size > PHOTO_MAX) {
@@ -451,6 +460,7 @@ export class BooksService {
       const data = { clientId, bookId, user, page, kind, text, spoiler: !!body?.spoiler, photoKey, reactions: {} };
       const ins = await this.notes.insert(data);
       const n = { ...data, ...ins.generatedMaps[0] } as BookNote;
+      if (photoKey) await this.uploads.confirm(photoKey).catch(() => undefined);
       this.notify('note', bookId, user);
       // nota nova não tem comentário: nem consulta
       return { note: (await this.withComments([n], false))[0], created: true };
@@ -458,7 +468,8 @@ export class BooksService {
       // o mesmo clientId chegou duas vezes ao mesmo tempo
       if (!isUniqueViolation(e)) throw e;
       const again = await this.notes.findOne({ where: { clientId }, select: ['id'] });
-      if (!again) throw e;
+      // não foi o clientId: foi a foto, usada por outra nota ao mesmo tempo
+      if (!again) throw bad('Essa foto já está em outra nota; manda a foto de novo');
       return { note: await this.noteOut(again.id), created: false };
     }
   }
@@ -514,7 +525,7 @@ export class BooksService {
 
   async react(user: ChatUserId, noteId: string, body: any) {
     const emoji = body?.emoji ?? null;
-    if (emoji !== null && (typeof emoji !== 'string' || !emoji.trim() || emoji.length > 16)) throw bad('Emoji inválido');
+    if (emoji !== null && !reacaoValida(typeof emoji === 'string' ? emoji.trim() : emoji)) throw bad('Reação inválida');
     // atualiza só a chave de quem reagiu, direto no jsonb
     const res: any[] = await this.db.query(
       emoji === null

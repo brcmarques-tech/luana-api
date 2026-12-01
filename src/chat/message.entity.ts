@@ -26,6 +26,8 @@ export class Message {
 
   // ===== mídia (some do servidor em 7 dias; a miniatura fica pra sempre) =====
 
+  // uma key = uma mensagem (nada de reaproveitar o arquivo de outra)
+  @Index({ unique: true, where: 'media_key IS NOT NULL' })
   @Column({ name: 'media_key', type: 'varchar', nullable: true })
   mediaKey: string | null;
 

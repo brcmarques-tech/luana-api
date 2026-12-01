@@ -10,6 +10,7 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { NodeHttpHandler } from '@smithy/node-http-handler';
 
 // o presigner ignora o systemClockOffset do client: corrige a data na mão (dev, relógio +3h)
 const signingNow = () => new Date(Date.now() + (Number(process.env.R2_CLOCK_OFFSET_MS) || 0));
@@ -58,11 +59,14 @@ export const validateMedia = (type: string, mime: string, size: number): string 
 export const mediaKeyFor = (author: ChatUserId, clientId: string, mime: string) =>
   `chat/${author}/${clientId}.${extOf(mime)}`;
 
-const CLIENT_ID_RE = /^[A-Za-z0-9_-]{6,80}$/;
+export const CLIENT_ID_RE = /^[A-Za-z0-9_-]{6,80}$/;
 export const validClientId = (id: unknown): id is string => typeof id === 'string' && CLIENT_ID_RE.test(id);
 
 // chat/ = mídia (some em 7 dias) · avatar/ = foto de perfil (fica) · books/ = foto de trecho (fica)
 const KEY_RE = /^(chat|avatar|books)\/(bruno|luana)\/[A-Za-z0-9_-]{6,80}\.[a-z0-9]{2,5}$/;
+
+// chat/<autor>/<clientId>.<ext> → clientId
+export const clientIdOfKey = (key: string) => /^[a-z]+\/[a-z]+\/([A-Za-z0-9_-]{6,80})\.[a-z0-9]{2,5}$/.exec(key)?.[1] ?? null;
 
 @Injectable()
 export class ChatStorage {
@@ -86,6 +90,8 @@ export class ChatStorage {
         responseChecksumValidation: 'WHEN_REQUIRED',
         // só em dev: o PC do Bruno nasce com o relógio +3h e a assinatura é recusada
         systemClockOffset: Number(process.env.R2_CLOCK_OFFSET_MS) || 0,
+        // R2 travado não segura a requisição (nem a limpeza) pra sempre
+        requestHandler: new NodeHttpHandler({ connectionTimeout: 5000, requestTimeout: 15000 }),
       });
     }
     this.log.log(`storage de mídia: ${this.driver}${this.driver === 'local' ? ` (${this.localDir})` : ''}`);

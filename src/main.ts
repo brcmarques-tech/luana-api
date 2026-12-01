@@ -4,6 +4,9 @@ import { AppModule } from './app.module';
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
+  // atrás de 1 proxy (Render): req.ip = último X-Forwarded-For, o que o proxy acrescenta
+  app.getHttpAdapter().getInstance().set('trust proxy', 1);
+
   app.enableCors({
     origin: [
       'https://luana-1-ano.onrender.com',

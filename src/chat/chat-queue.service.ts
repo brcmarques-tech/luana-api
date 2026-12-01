@@ -1,4 +1,4 @@
-import { BeforeApplicationShutdown, Injectable, Logger } from '@nestjs/common';
+import { BeforeApplicationShutdown, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Message } from './message.entity';
@@ -11,6 +11,18 @@ const RETRY_MAX_MS = 30_000;
 const PERMANENT_MAX_TRIES = 5; // erro de SQL (não de conexão): desiste depois disso
 const INSERT_BATCH = 50;
 const SHUTDOWN_WAIT_MS = 25_000; // o Render dá ~30 s entre o SIGTERM e o kill
+
+// leitura HTTP não espera o banco pra sempre: drain + consulta em até 10 s, senão 503
+export const READ_WAIT_MS = 10_000;
+export const withinOr503 = <T>(p: Promise<T>, ms = READ_WAIT_MS): Promise<T> => {
+  let timer: NodeJS.Timeout;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new ServiceUnavailableException('servidor ocupado, tenta de novo')), ms);
+  });
+  // a consulta que perdeu a corrida não pode virar unhandled rejection
+  p.catch(() => undefined);
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+};
 
 type Job =
   | { seq: number; kind: 'insert'; msg: Message }
@@ -36,6 +48,9 @@ export class ChatQueueService implements BeforeApplicationShutdown {
 
   // insert ignorado por conflito de client_id (reenvio de mensagem que já estava no banco)
   onInsertConflict: ((msg: Message) => void) | null = null;
+
+  // insert descartado por erro de SQL: a mensagem já tinha sido confirmada pro celular
+  onInsertDiscarded: ((msg: Message) => void) | null = null;
 
   constructor(@InjectRepository(Message) private readonly messages: Repository<Message>) {}
 
@@ -110,6 +125,13 @@ export class ChatQueueService implements BeforeApplicationShutdown {
             return;
           }
           this.log.error(`${desc}: DESCARTADO depois de ${tries} tentativas: ${err.message} ${this.dump(batch[0])}`);
+          if (batch[0].kind === 'insert') {
+            try {
+              this.onInsertDiscarded?.(batch[0].msg);
+            } catch (cbErr) {
+              this.log.warn(`aviso de descarte falhou: ${(cbErr as Error).message}`);
+            }
+          }
           return;
         }
         const wait = Math.min(RETRY_MIN_MS * 2 ** (tries - 1), this.shuttingDown ? RETRY_MIN_MS : RETRY_MAX_MS);

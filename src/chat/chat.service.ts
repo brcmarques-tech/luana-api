@@ -5,8 +5,10 @@ import { randomUUID } from 'crypto';
 import { Message, MessageType } from './message.entity';
 import { ChatUser } from './chat-user.entity';
 import { CHAT_USERS, ChatUserId, otherUser } from './chat-auth';
-import { ChatStorage, extOf, validateMedia } from './chat-storage';
+import { ChatStorage, clientIdOfKey, extOf, validClientId, validateMedia } from './chat-storage';
 import { ChatQueueService } from './chat-queue.service';
+import { ChatUploadsService } from './chat-uploads.service';
+import { intNaFaixa, numNaFaixa, reacaoValida, semNulo } from './texto';
 
 export const MEDIA_TTL_DAYS = 7;
 const PAGE_MAX = 60;
@@ -42,9 +44,12 @@ export interface StatusChange {
 }
 
 const THUMB_MAX = 12 * 1024;
+// miniatura: só data URL de imagem comum, base64 puro (nada de svg/html)
+const THUMB_RE = /^data:image\/(jpeg|webp|png);base64,[A-Za-z0-9+/=]+$/;
+// posição mais velha que isso não aparece pro outro
+export const LOCATION_MAX_AGE_MS = 2 * 3600_000;
 const MEDIA_TYPES = ['image', 'video', 'audio'];
 const UUID_RE = /^[0-9a-f-]{36}$/i;
-const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
 @Injectable()
 export class ChatService implements OnModuleInit {
@@ -60,13 +65,21 @@ export class ChatService implements OnModuleInit {
   // reenvio de mensagem antiga descoberto só na gravação: o gateway manda a original
   onReplaced: ((msg: Message) => void) | null = null;
 
+  // o banco recusou a mensagem (já confirmada pro celular): o gateway avisa os dois
+  onFailed: ((msg: Message) => void) | null = null;
+
   constructor(
     @InjectRepository(Message) private readonly messages: Repository<Message>,
     @InjectRepository(ChatUser) private readonly users: Repository<ChatUser>,
     private readonly storage: ChatStorage,
     private readonly queue: ChatQueueService,
+    private readonly uploads: ChatUploadsService,
   ) {
     queue.onInsertConflict = (m) => void this.reconcile(m);
+    queue.onInsertDiscarded = (m) => {
+      this.forget(m);
+      this.onFailed?.(m);
+    };
   }
 
   // garante as duas linhas de usuário e carrega as mensagens recentes
@@ -141,7 +154,7 @@ export class ChatService implements OnModuleInit {
   // idempotente pelo clientId: reenvio devolve a mesma mensagem. Não espera o banco
   async send(author: ChatUserId, input: SendInput, recipientOnline: boolean) {
     const clientId = input?.clientId;
-    if (typeof clientId !== 'string' || !clientId || clientId.length > 100) throw new Error('clientId inválido');
+    if (!validClientId(clientId)) throw new Error('clientId inválido');
     const known = this.byClient.get(clientId);
     if (known) return { message: known, created: false };
     const running = this.sending.get(clientId);
@@ -159,7 +172,7 @@ export class ChatService implements OnModuleInit {
   private async create(author: ChatUserId, input: SendInput, recipientOnline: boolean) {
     const type: MessageType = input.type ?? 'text';
     if (![...MEDIA_TYPES, 'text', 'location'].includes(type)) throw new Error('tipo inválido');
-    const text = (input.text ?? '').trim();
+    const text = typeof input.text === 'string' ? semNulo(input.text).trim() : '';
     if (type === 'text' && !text) throw new Error('mensagem vazia');
     if (text.length > 8000) throw new Error('mensagem longa demais');
     if (type === 'location' && (!Number.isFinite(input.lat) || !Number.isFinite(input.lng))) {
@@ -167,7 +180,7 @@ export class ChatService implements OnModuleInit {
     }
 
     // a mídia ainda confere o arquivo no storage (segurança); o INSERT vai pela fila igual
-    const media = MEDIA_TYPES.includes(type) ? await this.checkMedia(author, type, input.media) : null;
+    const media = MEDIA_TYPES.includes(type) ? await this.checkMedia(author, type, input.clientId, input.media) : null;
 
     const createdAt = this.now();
     const message = this.messages.create({
@@ -198,6 +211,8 @@ export class ChatService implements OnModuleInit {
     });
     this.remember(message);
     this.queue.insert(message);
+    // a key foi usada: a limpeza de envios não pedidos não apaga mais
+    if (media) this.queue.run(`upload usado ${media.mediaKey}`, () => this.uploads.confirm(media.mediaKey));
     return { message, created: true };
   }
 
@@ -219,25 +234,28 @@ export class ChatService implements OnModuleInit {
   }
 
   // confere a mídia já enviada pro storage e devolve as colunas a gravar
-  private async checkMedia(author: ChatUserId, type: MessageType, m: MediaInput | null | undefined) {
+  private async checkMedia(author: ChatUserId, type: MessageType, clientId: string, m: MediaInput | null | undefined) {
     if (!m) throw new Error('mídia ausente');
     if (!this.storage.validKey(m.key, author)) throw new Error('chave de mídia inválida');
+    // a key é chat/<autor>/<clientId>.<ext>: só a mensagem dona dela pode usar (nada de reaproveitar mídia alheia)
+    if (clientIdOfKey(m.key) !== clientId) throw new Error('a mídia não é desta mensagem');
+    if (typeof m.mime !== 'string') throw new Error('mime inválido');
     if (!m.key.endsWith('.' + extOf(m.mime))) throw new Error('mime não bate com o arquivo enviado');
     const real = await this.storage.size(m.key);
     if (real === null) throw new Error('arquivo da mídia não encontrado (envio não terminou?)');
     const err = validateMedia(type, m.mime, real);
     if (err) throw new Error(err);
     const thumb = m.thumb ?? null;
-    if (thumb !== null && (typeof thumb !== 'string' || !thumb.startsWith('data:image/') || thumb.length > THUMB_MAX)) {
+    if (thumb !== null && (typeof thumb !== 'string' || thumb.length > THUMB_MAX || !THUMB_RE.test(thumb))) {
       throw new Error('miniatura inválida ou maior que 12 KB');
     }
     return {
       mediaKey: m.key,
       mediaMime: m.mime,
       mediaSize: real,
-      mediaWidth: num(m.width) !== null ? Math.round(m.width) : null,
-      mediaHeight: num(m.height) !== null ? Math.round(m.height) : null,
-      mediaDuration: num(m.duration),
+      mediaWidth: intNaFaixa(m.width, 1, 20_000),
+      mediaHeight: intNaFaixa(m.height, 1, 20_000),
+      mediaDuration: numNaFaixa(m.duration, 0, 86_400),
       mediaThumb: thumb,
       mediaExpiresAt: new Date(Date.now() + MEDIA_TTL_DAYS * 24 * 3600 * 1000),
       mediaExpired: false,
@@ -248,11 +266,19 @@ export class ChatService implements OnModuleInit {
     return this.load(id);
   }
 
+  // clientId já virou mensagem (ou está virando)? Então o link de envio dele não sai de novo
+  async clientIdUsed(clientId: string) {
+    if (this.byClient.has(clientId) || this.sending.has(clientId)) return true;
+    await this.queue.drain();
+    return this.messages.exist({ where: { clientId } });
+  }
+
   // reação: emoji vazio/null remove a minha
   async react(user: ChatUserId, id: string, emoji: string | null | undefined) {
     if (typeof id !== 'string' || !UUID_RE.test(id)) return null;
     const value = typeof emoji === 'string' ? emoji.trim() : '';
-    if (value.length > 16) return null;
+    // só a lista fixa (vazio/null remove)
+    if (value && !reacaoValida(value)) return null;
     const msg = await this.load(id);
     if (!msg || msg.deletedAt) return null;
     const reactions = { ...(msg.reactions ?? {}) };
@@ -294,13 +320,28 @@ export class ChatService implements OnModuleInit {
     await this.queue.drain();
     const rows = await this.users.find();
     const out: Record<string, { lat: number; lng: number; accuracy: number | null; at: Date } | null> = {};
+    const fresh = Date.now() - LOCATION_MAX_AGE_MS;
     for (const id of Object.keys(CHAT_USERS)) {
       const u = rows.find((r) => r.id === id);
-      out[id] = u && u.lastLat !== null && u.lastLng !== null
+      out[id] = u && u.lastLat !== null && u.lastLng !== null && u.lastLocAt && u.lastLocAt.getTime() >= fresh
         ? { lat: u.lastLat, lng: u.lastLng, accuracy: u.lastAccuracy, at: u.lastLocAt }
         : null;
     }
     return out;
+  }
+
+  // posição velha não fica guardada (roda 1x por dia)
+  clearOldLocations() {
+    const before = new Date(Date.now() - LOCATION_MAX_AGE_MS);
+    return new Promise<number>((resolve) =>
+      this.queue.run('limpar localizações velhas', async () => {
+        const r = await this.users.update(
+          { lastLocAt: LessThan(before) },
+          { lastLat: null, lastLng: null, lastAccuracy: null, lastLocAt: null },
+        );
+        resolve(r.affected ?? 0);
+      }),
+    );
   }
 
   // UPDATE … RETURNING id pela fila: devolve só os ids que a memória não tinha resolvido

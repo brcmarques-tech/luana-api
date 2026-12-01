@@ -13,6 +13,25 @@ const BODY_BY_TYPE: Record<string, string> = {
   location: '📍 Localização',
 };
 
+// só serviços de push de verdade (senão o servidor vira proxy de POST pra qualquer lugar)
+const PUSH_HOSTS = [
+  /^fcm\.googleapis\.com$/,
+  /^([a-z0-9-]+\.)*push\.apple\.com$/,
+  /^updates\.push\.services\.mozilla\.com$/,
+  /^([a-z0-9-]+\.)*notify\.windows\.com$/,
+];
+
+export const pushEndpointOk = (endpoint: string) => {
+  try {
+    const u = new URL(endpoint);
+    return (
+      u.protocol === 'https:' && !u.username && !u.password && (u.port === '' || u.port === '443') && PUSH_HOSTS.some((re) => re.test(u.hostname))
+    );
+  } catch {
+    return false;
+  }
+};
+
 @Injectable()
 export class ChatPushService {
   private readonly log = new Logger('ChatPush');
@@ -35,7 +54,7 @@ export class ChatPushService {
   async subscribe(user: ChatUserId, body: any) {
     const endpoint = body?.endpoint;
     const keys = body?.keys;
-    if (typeof endpoint !== 'string' || !/^https:\/\//.test(endpoint) || !keys?.p256dh || !keys?.auth) {
+    if (typeof endpoint !== 'string' || endpoint.length > 1000 || !pushEndpointOk(endpoint) || !keys?.p256dh || !keys?.auth) {
       return false;
     }
     await this.subs.upsert(
@@ -65,7 +84,7 @@ export class ChatPushService {
       await Promise.all(
         subs.map((s) =>
           webpush
-            .sendNotification({ endpoint: s.endpoint, keys: s.keys }, payload, { TTL: 24 * 3600 })
+            .sendNotification({ endpoint: s.endpoint, keys: s.keys }, payload, { TTL: 24 * 3600, timeout: 10_000 })
             .catch(async (e) => {
               if (e?.statusCode === 404 || e?.statusCode === 410) {
                 await this.subs.delete({ endpoint: s.endpoint });

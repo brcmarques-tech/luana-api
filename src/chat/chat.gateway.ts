@@ -44,6 +44,13 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   ) {
     // reenvio de mensagem que já estava no banco: os dois recebem a original (casa pelo clientId)
     chat.onReplaced = (m) => this.broadcastMessage(m.author as ChatUserId, m);
+    // o banco recusou de vez uma mensagem já confirmada: os dois ficam sabendo
+    chat.onFailed = (m) => {
+      const author = m.author as ChatUserId;
+      const payload = { clientId: m.clientId, id: m.id };
+      this.emitTo(author, 'message:failed', payload);
+      this.emitTo(otherUser(author), 'message:failed', payload);
+    };
   }
 
   isOnline(id: ChatUserId) {

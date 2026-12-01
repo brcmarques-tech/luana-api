@@ -42,6 +42,28 @@ const uniqAuthors = (list: string[]) => {
   });
 };
 
+// título só em japonês/cirílico/emoji some no fold: aí o match_key não serve pra juntar
+// (senão "ノルウェイの森" e "Мастер и Маргарита" do mesmo autor-vazio viram o mesmo livro)
+export const hasTitleKey = (title: string) => fold(title ?? '') !== '';
+
+// sinopse do Google vem com HTML (<p>, <br>, <b>...): vira texto puro
+const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'" };
+export const plainText = (s: string) =>
+  s
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\/\s*(p|div|li|h[1-6])\s*>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&(#\d{1,7}|#x[0-9a-f]{1,6}|[a-z]+|#39);/gi, (m, e: string) => {
+      const low = e.toLowerCase();
+      if (ENTITIES[low] !== undefined) return ENTITIES[low];
+      const code = low.startsWith('#x') ? parseInt(low.slice(2), 16) : low.startsWith('#') ? parseInt(low.slice(1), 10) : NaN;
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : m;
+    })
+    .replace(/\u0000/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
 // título + sobrenome do 1º autor: "dom casmurro|assis"
 export const matchKeyOf = (title: string, authors: string[]) => {
   const author = fold(authors?.[0] ?? '').split(' ').pop() ?? '';
@@ -72,7 +94,7 @@ const normLang = (l: string | undefined | null) => {
 
 const cut = (s: unknown, max: number): string | null => {
   if (typeof s !== 'string') return null;
-  const t = s.trim();
+  const t = s.replace(/\u0000/g, '').trim();
   return t ? t.slice(0, max) : null;
 };
 
@@ -171,7 +193,7 @@ export class BookSearchService {
           isbn13,
           publisher: cut(v.publisher, 200),
           year: Number.isFinite(year) ? year : null,
-          description: cut(v.description, 5000),
+          description: typeof v.description === 'string' ? cut(plainText(v.description), 5000) : null,
           language: normLang(v.language),
           openLibraryKey: null,
           googleId: cut(it.id, 40),
@@ -235,8 +257,8 @@ export class BookSearchService {
     const byIsbn = new Map<string, FoundBook>();
     const byKey = new Map<string, FoundBook>();
     mixed.forEach((b, i) => {
-      const mk = matchKeyOf(b.title, b.authors);
-      const dup = (b.isbn13 && byIsbn.get(b.isbn13)) || byKey.get(mk);
+      const mk = hasTitleKey(b.title) ? matchKeyOf(b.title, b.authors) : null;
+      const dup = (b.isbn13 && byIsbn.get(b.isbn13)) || (mk && byKey.get(mk));
       if (dup) {
         // completa o que faltava no primeiro com o duplicado
         for (const f of Object.keys(b) as (keyof FoundBook)[]) {
@@ -247,7 +269,7 @@ export class BookSearchService {
         return;
       }
       if (b.isbn13) byIsbn.set(b.isbn13, b);
-      byKey.set(mk, b);
+      if (mk) byKey.set(mk, b);
       out.push({ b, rank: i });
     });
 

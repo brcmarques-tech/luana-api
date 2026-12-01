@@ -51,4 +51,12 @@ export class ChatCleanupService implements OnApplicationBootstrap {
     }
     return total;
   }
+
+  // localização com mais de 2 h não fica no banco
+  @Cron(CronExpression.EVERY_DAY_AT_5AM)
+  clearOldLocations() {
+    void this.chat.clearOldLocations().then((n) => {
+      if (n) this.log.log(`${n} localização(ões) velha(s) apagada(s)`);
+    });
+  }
 }

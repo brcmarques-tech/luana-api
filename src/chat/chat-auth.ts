@@ -1,5 +1,5 @@
 import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
-import { timingSafeEqual } from 'crypto';
+import { createHash, timingSafeEqual } from 'crypto';
 
 export const CHAT_USERS = {
   bruno: { name: 'Bruno' },
@@ -16,24 +16,60 @@ const safeEqual = (a: string, b: string) => {
   return ba.length === bb.length && timingSafeEqual(ba, bb);
 };
 
-// cada um entra por um link pessoal com token longo (CHAT_TOKEN_BRUNO / CHAT_TOKEN_LUANA)
-export const userFromToken = (token: string | undefined): ChatUserId | null => {
-  if (!token) return null;
+export const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
+
+// token de aparelho: 32 bytes em base64url
+const DEVICE_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+
+// ===== aparelhos logados: índice sha256 → aparelho, em memória =====
+// são poucos (dois usuários): o ChatDevicesService carrega tudo no boot e relê a
+// cada 2 min; login/logout mexem aqui na hora. Assim a checagem segue síncrona
+// (guard, handshake do socket do chat e das chamadas, ?k= das mídias)
+export interface DeviceRef {
+  id: string;
+  user: ChatUserId;
+  createdAt: number;
+}
+
+export const deviceIndex = new Map<string, DeviceRef>();
+
+// avisado a cada uso (o service grava o last_used_at de tempos em tempos)
+export const deviceUse: { onUse: ((id: string) => void) | null } = { onUse: null };
+
+export interface ChatAuth {
+  user: ChatUserId;
+  // null = token mestre da env (CHAT_TOKEN_*), usado em dev e nos links antigos
+  deviceId: string | null;
+}
+
+export const authFromToken = (token: string | undefined): ChatAuth | null => {
+  if (!token || typeof token !== 'string') return null;
+  if (DEVICE_TOKEN_RE.test(token)) {
+    const d = deviceIndex.get(hashToken(token));
+    if (d) {
+      deviceUse.onUse?.(d.id);
+      return { user: d.user, deviceId: d.id };
+    }
+  }
   for (const id of Object.keys(CHAT_USERS) as ChatUserId[]) {
     const expected = process.env[`CHAT_TOKEN_${id.toUpperCase()}`];
-    if (expected && expected.length >= 24 && safeEqual(token, expected)) return id;
+    if (expected && expected.length >= 24 && safeEqual(token, expected)) return { user: id, deviceId: null };
   }
   return null;
 };
+
+// token do aparelho (login) ou o mestre da env
+export const userFromToken = (token: string | undefined): ChatUserId | null => authFromToken(token)?.user ?? null;
 
 @Injectable()
 export class ChatAuthGuard implements CanActivate {
   canActivate(context: ExecutionContext): boolean {
     const req = context.switchToHttp().getRequest();
     const auth: string = req.headers['authorization'] ?? '';
-    const user = userFromToken(auth.replace(/^Bearer /, ''));
-    if (!user) throw new UnauthorizedException('Link do chat inválido');
-    req.chatUser = user;
+    const found = authFromToken(auth.replace(/^Bearer /, ''));
+    if (!found) throw new UnauthorizedException('Link do chat inválido');
+    req.chatUser = found.user;
+    req.chatDeviceId = found.deviceId;
     return true;
   }
 }

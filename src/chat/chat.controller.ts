@@ -3,6 +3,7 @@ import { ChatAuthGuard, ChatUserId, otherUser } from './chat-auth';
 import { ChatService, MEDIA_TTL_DAYS } from './chat.service';
 import { ChatGateway } from './chat.gateway';
 import { avatarVersion } from './chat-avatar.controller';
+import { withinOr503 } from './chat-queue.service';
 
 @Controller('chat')
 @UseGuards(ChatAuthGuard)
@@ -16,7 +17,7 @@ export class ChatController {
   @Get('me')
   async me(@Req() req) {
     const me: ChatUserId = req.chatUser;
-    const [mine, other] = await Promise.all([this.chat.getUser(me), this.chat.getUser(otherUser(me))]);
+    const [mine, other] = await withinOr503(Promise.all([this.chat.getUser(me), this.chat.getUser(otherUser(me))]));
     return {
       me,
       myAvatarVersion: avatarVersion(mine),
@@ -35,6 +36,6 @@ export class ChatController {
   @Get('messages')
   messages(@Query('before') before?: string, @Query('limit') limit?: string) {
     const date = before ? new Date(before) : null;
-    return this.chat.page(date && !Number.isNaN(date.getTime()) ? date : null, Number(limit) || 40);
+    return withinOr503(this.chat.page(date && !Number.isNaN(date.getTime()) ? date : null, Number(limit) || 40));
   }
 }

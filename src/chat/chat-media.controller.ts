@@ -20,6 +20,9 @@ import { ChatAuthGuard, ChatUserId, userFromToken } from './chat-auth';
 import { ChatService } from './chat.service';
 import { ChatStorage, LOCAL_PUT_MAX, extOf, mediaKeyFor, validClientId, validateMedia } from './chat-storage';
 import { ChatPushService } from './chat-push.service';
+import { ChatUploadsService } from './chat-uploads.service';
+import { withinOr503 } from './chat-queue.service';
+import { overLimit } from './rate-limit';
 
 // token pelo header ou por ?k= (pra <img src>/<video src>, que não mandam header)
 const userFromReq = (req: Request): ChatUserId | null => {
@@ -29,26 +32,23 @@ const userFromReq = (req: Request): ChatUserId | null => {
 
 // ===== travas de custo (o R2 só cobra se passar do gratuito: 10 GB, 1M envios e 10M leituras por mês) =====
 
-const GB = 1024 ** 3;
-const STORAGE_CAP = (Number(process.env.CHAT_STORAGE_CAP_GB) || 8) * GB;
 const UPLOADS_PER_HOUR = 120; // por pessoa
 const READS_PER_HOUR = 3000; // por pessoa: no máximo ~4,5M leituras/mês pros dois
 
-// janela fixa de 1 h em memória (instância única)
-const hits = new Map<string, { start: number; n: number }>();
-const overLimit = (bucket: string, max: number) => {
-  const now = Date.now();
-  const h = hits.get(bucket);
-  if (!h || now - h.start > 3600_000) {
-    hits.set(bucket, { start: now, n: 1 });
-    return false;
-  }
-  return ++h.n > max;
+// nome do arquivo baixado no horário de Brasília (o servidor roda em UTC)
+const fmtSP = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Sao_Paulo',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+export const friendlyName = (d: Date, mime: string) => {
+  const p = Object.fromEntries(fmtSP.formatToParts(d).map((x) => [x.type, x.value]));
+  return `nos-${p.year}-${p.month}-${p.day}_${p.hour}${p.minute}.${extOf(mime)}`;
 };
-
-const pad = (n: number) => String(n).padStart(2, '0');
-const friendlyName = (d: Date, mime: string) =>
-  `nos-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}.${extOf(mime)}`;
 
 @Controller('chat')
 export class ChatMediaController {
@@ -56,6 +56,7 @@ export class ChatMediaController {
     private readonly chat: ChatService,
     private readonly storage: ChatStorage,
     private readonly push: ChatPushService,
+    private readonly uploads: ChatUploadsService,
   ) {}
 
   // 1) celular pede onde subir o arquivo
@@ -69,13 +70,10 @@ export class ChatMediaController {
     if (overLimit(`up:${user}`, UPLOADS_PER_HOUR)) {
       throw new HttpException('Muitos envios em pouco tempo, espera um pouquinho', HttpStatus.TOO_MANY_REQUESTS);
     }
-    const { usedBytes } = await this.chat.storageUsage();
-    if (usedBytes + Number(body.size) > STORAGE_CAP) {
-      throw new BadRequestException(
-        `Espaço do chat cheio (${Math.round(STORAGE_CAP / GB)} GB). Espera algumas mídias expirarem ou apaga vídeos grandes.`,
-      );
-    }
+    // clientId que já virou mensagem: um link novo sobrescreveria a mídia antiga
+    if (await this.chat.clientIdUsed(body.clientId)) throw new BadRequestException('Essa mensagem já foi enviada (clientId repetido)');
     const key = mediaKeyFor(user, body.clientId, body.mime);
+    await this.uploads.reserve(user, key, Number(body.size));
     return {
       uploadUrl: await this.storage.uploadUrl(key, body.mime, Number(body.size)),
       method: 'PUT',
@@ -134,7 +132,7 @@ export class ChatMediaController {
     if (!reader) throw new UnauthorizedException('Link do chat inválido');
     if (overLimit(`get:${reader}`, READS_PER_HOUR)) return res.status(429).json({ error: 'muitas leituras, tenta daqui a pouco' });
     if (!/^[0-9a-f-]{36}$/i.test(id)) return res.status(404).json({ error: 'não encontrada' });
-    const msg = await this.chat.findOne(id);
+    const msg = await withinOr503(this.chat.findOne(id));
     if (!msg || !msg.mediaKey) return res.status(404).json({ error: 'não encontrada' });
     if (msg.deletedAt || msg.mediaExpired) return res.status(410).json({ error: 'expirou' });
 
@@ -187,13 +185,13 @@ export class ChatMediaController {
   @Get('storage')
   @UseGuards(ChatAuthGuard)
   storageUsage() {
-    return this.chat.storageUsage();
+    return withinOr503(this.chat.storageUsage());
   }
 
   @Get('locations')
   @UseGuards(ChatAuthGuard)
   locations() {
-    return this.chat.locations();
+    return withinOr503(this.chat.locations());
   }
 
   // ===== Web Push =====

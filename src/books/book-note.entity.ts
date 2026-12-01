@@ -33,6 +33,7 @@ export class BookNote {
   spoiler: boolean;
 
   // foto do trecho: books/<autor>/<id>.jpg (fica para sempre)
+  @Index({ unique: true, where: 'photo_key IS NOT NULL' })
   @Column({ name: 'photo_key', type: 'varchar', nullable: true })
   photoKey: string | null;
 

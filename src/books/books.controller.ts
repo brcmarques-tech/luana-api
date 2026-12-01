@@ -6,6 +6,8 @@ import {
   Delete,
   Get,
   HttpCode,
+  HttpException,
+  HttpStatus,
   Param,
   ParseUUIDPipe,
   Post,
@@ -21,10 +23,13 @@ import { createReadStream } from 'fs';
 import { Request, Response } from 'express';
 import { ChatAuthGuard, ChatUserId, userFromToken } from '../chat/chat-auth';
 import { ChatStorage } from '../chat/chat-storage';
+import { ChatUploadsService } from '../chat/chat-uploads.service';
+import { overLimit } from '../chat/rate-limit';
 import { BookSearchService } from './book-search.service';
 import { BooksService, PHOTO_MAX } from './books.service';
 
 const PHOTO_MIMES = ['image/jpeg', 'image/webp'];
+const PHOTO_URLS_PER_HOUR = 30; // por pessoa
 const uuid = new ParseUUIDPipe({ exceptionFactory: () => new BadRequestException('id inválido') });
 
 const clampLimit = (v: unknown, def: number, max: number) => {
@@ -53,6 +58,7 @@ export class BooksController {
     private readonly books: BooksService,
     private readonly search: BookSearchService,
     private readonly storage: ChatStorage,
+    private readonly uploads: ChatUploadsService,
   ) {}
 
   // ===== busca e catálogo =====
@@ -123,7 +129,11 @@ export class BooksController {
     const size = Number(body?.size);
     if (!PHOTO_MIMES.includes(body?.mime)) throw new BadRequestException('A foto precisa ser JPG ou WebP');
     if (!(size > 0 && size <= PHOTO_MAX)) throw new BadRequestException('Foto grande demais: máximo 5 MB');
+    if (overLimit(`book-photo:${user}`, PHOTO_URLS_PER_HOUR)) {
+      throw new HttpException('Muitas fotos em pouco tempo, espera um pouquinho', HttpStatus.TOO_MANY_REQUESTS);
+    }
     const key = `books/${user}/${randomBytes(9).toString('base64url')}.${body.mime === 'image/webp' ? 'webp' : 'jpg'}`;
+    await this.uploads.reserve(user, key, size);
     return {
       uploadUrl: await this.storage.uploadUrl(key, body.mime, size),
       method: 'PUT',
@@ -165,9 +175,13 @@ export class BooksController {
     const key = await this.books.photoKeyOf(noteId);
     if (!key) return res.status(404).json({ error: 'sem foto' });
 
-    // a foto de uma nota nunca muda: pode cachear bastante
+    if (this.storage.driver === 'r2') {
+      // a URL assinada vale 1 h: o redirect não pode ficar em cache mais que isso
+      res.setHeader('Cache-Control', 'private, max-age=3000');
+      return res.redirect(302, await this.storage.downloadUrl(key, null));
+    }
+    // a foto de uma nota nunca muda: servida daqui pode cachear bastante
     res.setHeader('Cache-Control', 'private, max-age=86400');
-    if (this.storage.driver === 'r2') return res.redirect(302, await this.storage.downloadUrl(key, null));
     res.setHeader('Content-Type', key.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
     createReadStream(this.storage.localPath(key))
       .on('error', () => res.status(404).end())
