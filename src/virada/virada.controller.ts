@@ -1,7 +1,8 @@
-import { Controller, Get, Header, HttpException, HttpStatus } from '@nestjs/common';
+import { Controller, Get, Header, HttpException, HttpStatus, Req } from '@nestjs/common';
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { LANCAMENTO_2_0, lancou } from './lancamento';
+import { authFromToken } from '../chat/chat-auth';
 
 // A carta da virada mora AQUI (src/virada/carta-2027.txt), não no site: quem abre
 // o código-fonte da página não lê antes da hora. Formato do arquivo:
@@ -34,12 +35,15 @@ export class ViradaController {
   }
 
   // pública (sem login): só depois de 01/01/2027 00:00 BRT pela hora do servidor
-  // (em dev, LANCAMENTO_FORCAR=ja também abre — ver lancamento.ts)
+  // (em dev, LANCAMENTO_FORCAR=ja também abre — ver lancamento.ts). Antes da hora,
+  // só o BRUNO (token de aparelho dele no Authorization: a prévia do site) lê.
   @Get('virada/carta')
   @Header('Cache-Control', 'no-store')
-  carta() {
+  carta(@Req() req) {
     const falta = LANCAMENTO_2_0 - Date.now();
-    if (falta > 0 && !lancou()) throw new HttpException({ erro: 'ainda não', faltaMs: falta }, HttpStatus.FORBIDDEN);
+    const auth: string = req.headers?.['authorization'] ?? '';
+    const ehBruno = !!auth && authFromToken(auth.replace(/^Bearer /, ''))?.user === 'bruno';
+    if (falta > 0 && !lancou() && !ehBruno) throw new HttpException({ erro: 'ainda não', faltaMs: falta }, HttpStatus.FORBIDDEN);
     return lerCarta();
   }
 }
