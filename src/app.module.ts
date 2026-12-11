@@ -13,6 +13,7 @@ import { CallsModule } from './calls/calls.module';
 import { NosModule } from './nos/nos.module';
 import { ListasModule } from './listas/listas.module';
 import { LembrancasModule } from './lembrancas/lembrancas.module';
+import { JogamosModule } from './jogamos/jogamos.module';
 import { HealthController } from './health.controller';
 
 @Module({
@@ -48,6 +49,7 @@ import { HealthController } from './health.controller';
     BooksModule,
     CallsModule,
     NosModule,
+    JogamosModule,
     ListasModule,
     LembrancasModule,
   ],
