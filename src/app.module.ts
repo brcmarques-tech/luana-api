@@ -11,6 +11,7 @@ import { ChatModule } from './chat/chat.module';
 import { BooksModule } from './books/books.module';
 import { CallsModule } from './calls/calls.module';
 import { NosModule } from './nos/nos.module';
+import { ListasModule } from './listas/listas.module';
 import { LembrancasModule } from './lembrancas/lembrancas.module';
 import { HealthController } from './health.controller';
 
@@ -47,6 +48,7 @@ import { HealthController } from './health.controller';
     BooksModule,
     CallsModule,
     NosModule,
+    ListasModule,
     LembrancasModule,
   ],
   controllers: [HealthController],
