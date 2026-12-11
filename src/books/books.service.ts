@@ -7,7 +7,7 @@ import { ChatStorage, validClientId } from '../chat/chat-storage';
 import { ChatUploadsService } from '../chat/chat-uploads.service';
 import { reacaoValida, semNulo } from '../chat/texto';
 import { Book } from './book.entity';
-import { BookEntry, SHELF_STATUSES, ShelfStatus } from './book-entry.entity';
+import { BookEntry, ReadDate, SHELF_STATUSES, ShelfStatus } from './book-entry.entity';
 import { BookSession } from './book-session.entity';
 import { BookNote, NOTE_KINDS } from './book-note.entity';
 import { BookNoteComment } from './book-note-comment.entity';
@@ -69,8 +69,35 @@ const entryOut = (e: BookEntry) => ({
   rating: e.rating,
   review: e.review,
   favorite: e.favorite,
+  readDates: e.readDates ?? [],
   updatedAt: e.updatedAt,
 });
+
+// leituras de um livro já lido: [{ at: 'AAAA' | 'AAAA-MM' | 'AAAA-MM-DD' | null, with: texto | null }]
+const READ_AT = /^(\d{4})(?:-(0[1-9]|1[0-2])(?:-(0[1-9]|[12]\d|3[01]))?)?$/;
+const parseReadDates = (v: unknown): ReadDate[] => {
+  if (v == null) return [];
+  if (!Array.isArray(v)) throw bad('readDates precisa ser uma lista');
+  if (v.length > 50) throw bad('Leituras demais: máximo 50');
+  return v.map((r: any) => {
+    if (!r || typeof r !== 'object') throw bad('Leitura inválida');
+    let at: string | null = null;
+    if (r.at != null && r.at !== '') {
+      const m = READ_AT.exec(String(r.at));
+      if (!m || +m[1] < 1900 || +m[1] > 2200) throw bad('Data da leitura inválida (use AAAA, AAAA-MM ou AAAA-MM-DD)');
+      at = m[0];
+    }
+    return { at, with: optText(r.with, 120, 'Com quem/onde') };
+  });
+};
+
+// capa enviada do celular (livro que a busca não acha): /books/cover/<pessoa>/capa-xxx.jpg
+export const COVER_MAX = 2 * 1024 * 1024;
+const COVER_PATH = /^\/books\/cover\/(bruno|luana)\/(capa-[A-Za-z0-9_-]{6,80}\.(?:jpg|webp))$/;
+export const coverKeyOf = (url: string) => {
+  const m = COVER_PATH.exec(url);
+  return m ? `books/${m[1]}/${m[2]}` : null;
+};
 
 const sessionOut = (s: BookSession) => ({
   id: s.id,
@@ -154,7 +181,18 @@ export class BooksService {
       .map((a: string) => semNulo(a).trim().slice(0, 120))
       .slice(0, 10);
     const cover = optText(body?.coverUrl, 500, 'coverUrl');
-    if (cover && !/^https:\/\//.test(cover)) throw bad('A capa precisa ser um link https');
+    const coverKey = cover ? coverKeyOf(cover) : null;
+    if (cover && !coverKey && !/^https:\/\//.test(cover)) throw bad('A capa precisa ser um link https');
+    if (coverKey) {
+      // foto da capa tirada no celular: só a própria pessoa, e tem que ter subido
+      if (!coverKey.startsWith(`books/${user}/`)) throw bad('Capa inválida');
+      const size = await this.storage.size(coverKey);
+      if (size == null) throw bad('A capa não terminou de subir');
+      if (size > COVER_MAX) {
+        await this.storage.remove(coverKey).catch(() => {});
+        throw bad('Capa grande demais: máximo 2 MB');
+      }
+    }
     const isbnRaw = optText(body?.isbn13, 20, 'isbn13');
     const isbn13 = isbnRaw ? asIsbn13(isbnRaw) : null;
     if (isbnRaw && !isbn13) throw bad('ISBN inválido');
@@ -185,6 +223,7 @@ export class BooksService {
     try {
       const ins = await this.books.insert(data);
       const book = { ...data, ...ins.generatedMaps[0] } as Book;
+      if (coverKey) await this.uploads.confirm(coverKey).catch(() => undefined);
       this.notify('book', book.id, user);
       return { book: bookOut(book), created: true };
     } catch (e) {
@@ -222,6 +261,8 @@ export class BooksService {
     if (!Object.keys(patch).length) return b;
     try {
       await this.books.update(b.id, patch);
+      const ck = patch.coverUrl ? coverKeyOf(patch.coverUrl) : null;
+      if (ck) await this.uploads.confirm(ck).catch(() => undefined);
       return { ...b, ...patch };
     } catch (e) {
       // chave já usada por outro livro: deixa como está
@@ -290,11 +331,13 @@ export class BooksService {
     }
     if (b.review !== undefined) e.review = optText(b.review, 20_000, 'Resenha');
     if (b.favorite !== undefined) e.favorite = !!b.favorite;
+    if (b.readDates !== undefined) e.readDates = parseReadDates(b.readDates);
 
     // regras da estante
     if (e.status === 'lendo' && !e.startedAt) e.startedAt = new Date();
     if (e.status === 'lido') {
-      if (!e.finishedAt) e.finishedAt = new Date();
+      // terminou agora: data de hoje. Mandou finishedAt: null de propósito = "já li faz tempo, não lembro quando"
+      if (!e.finishedAt && prevStatus !== 'lido' && b.finishedAt === undefined) e.finishedAt = new Date();
       if (book.pages && (b.status !== undefined || !cur)) e.currentPage = book.pages;
     } else if (b.status !== undefined && prevStatus === 'lido' && b.finishedAt === undefined && (e.status === 'lendo' || e.status === 'quero')) {
       // voltou a ler: o término antigo não vale mais
@@ -436,7 +479,7 @@ export class BooksService {
     }
 
     const kind = body?.kind ?? 'nota';
-    if (!NOTE_KINDS.includes(kind)) throw bad('Tipo de nota inválido (use nota, citacao, destaque ou pergunta)');
+    if (!NOTE_KINDS.includes(kind)) throw bad('Tipo de nota inválido (use nota, citacao, destaque, pergunta, ficou, personagem ou conversa)');
     const text = optText(body?.text, 10_000, 'Texto') ?? '';
     const photoKey = body?.photoKey ?? null;
     if (!text && !photoKey) throw bad('A nota precisa de texto ou foto');
@@ -445,7 +488,7 @@ export class BooksService {
     if (!exists) throw new NotFoundException('Livro não encontrado');
 
     if (photoKey != null) {
-      if (!this.storage.validKey(photoKey) || !photoKey.startsWith(`books/${user}/`)) throw bad('Foto inválida');
+      if (!this.storage.validKey(photoKey) || !photoKey.startsWith(`books/${user}/`) || photoKey.includes('/capa-')) throw bad('Foto inválida');
       // uma foto = uma nota (nada de apontar pra foto de outra nota)
       if (await this.notes.exist({ where: { photoKey } })) throw bad('Essa foto já está em outra nota; manda a foto de novo');
       const size = await this.storage.size(photoKey);
@@ -486,7 +529,7 @@ export class BooksService {
     const patch: Partial<BookNote> = {};
     if (body?.page !== undefined) patch.page = optInt(body.page, 'Página');
     if (body?.kind !== undefined) {
-      if (!NOTE_KINDS.includes(body.kind)) throw bad('Tipo de nota inválido (use nota, citacao, destaque ou pergunta)');
+      if (!NOTE_KINDS.includes(body.kind)) throw bad('Tipo de nota inválido (use nota, citacao, destaque, pergunta, ficou, personagem ou conversa)');
       patch.kind = body.kind;
     }
     if (body?.text !== undefined) {

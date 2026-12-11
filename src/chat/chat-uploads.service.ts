@@ -78,6 +78,7 @@ export class ChatUploadsService {
       `SELECT EXISTS (SELECT 1 FROM chat_messages WHERE media_key = $1)
            OR EXISTS (SELECT 1 FROM book_notes WHERE photo_key = $1)
            OR EXISTS (SELECT 1 FROM chat_users WHERE avatar_key = $1)
+           OR EXISTS (SELECT 1 FROM books WHERE cover_url = '/books/cover/' || substr($1, 7))
            OR EXISTS (SELECT 1 FROM nos_photos WHERE key = $1 OR medium_key = $1)
            OR EXISTS (SELECT 1 FROM nos_places WHERE music->>'key' = $1) AS used`,
       [key],

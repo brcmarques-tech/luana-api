@@ -3,6 +3,10 @@ import { Column, Entity, Index, PrimaryColumn, UpdateDateColumn } from 'typeorm'
 export type ShelfStatus = 'quero' | 'lendo' | 'lido' | 'abandonei';
 export const SHELF_STATUSES: ShelfStatus[] = ['quero', 'lendo', 'lido', 'abandonei'];
 
+// uma leitura terminada: quando (só o ano, ano-mês ou o dia; null = "faz tempo, não lembro")
+// e com quem/onde ("li junto com a Luana", "na praia")
+export type ReadDate = { at: string | null; with: string | null };
+
 // estante de UMA pessoa para UM livro
 @Entity('book_entries')
 @Index(['user', 'status'])
@@ -36,6 +40,10 @@ export class BookEntry {
 
   @Column({ default: false })
   favorite: boolean;
+
+  // todas as vezes que leu (releituras); vazio = só o finishedAt de sempre
+  @Column({ name: 'read_dates', type: 'jsonb', default: () => "'[]'::jsonb" })
+  readDates: ReadDate[];
 
   @UpdateDateColumn({ name: 'updated_at', type: 'timestamptz' })
   updatedAt: Date;

@@ -1,7 +1,8 @@
 import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm';
 
-export type NoteKind = 'nota' | 'citacao' | 'destaque' | 'pergunta';
-export const NOTE_KINDS: NoteKind[] = ['nota', 'citacao', 'destaque', 'pergunta'];
+// ficou / personagem / conversa: anotações de memória de um livro já lido
+export type NoteKind = 'nota' | 'citacao' | 'destaque' | 'pergunta' | 'ficou' | 'personagem' | 'conversa';
+export const NOTE_KINDS: NoteKind[] = ['nota', 'citacao', 'destaque', 'pergunta', 'ficou', 'personagem', 'conversa'];
 
 @Entity('book_notes')
 @Index(['bookId', 'createdAt'])
