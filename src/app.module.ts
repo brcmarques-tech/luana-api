@@ -17,6 +17,7 @@ import { AdoisModule } from './adois/adois.module';
 import { JogamosModule } from './jogamos/jogamos.module';
 import { UsoModule } from './uso/uso.module';
 import { MenuConfigModule } from './config/menu-config.module';
+import { ViradaModule } from './virada/virada.module';
 import { HealthController } from './health.controller';
 
 @Module({
@@ -58,6 +59,7 @@ import { HealthController } from './health.controller';
     AdoisModule,
     UsoModule,
     MenuConfigModule,
+    ViradaModule,
   ],
   controllers: [HealthController],
 })

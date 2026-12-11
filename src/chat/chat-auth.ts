@@ -1,5 +1,6 @@
 import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
 import { createHash, timingSafeEqual } from 'crypto';
+import { aindaNao, erroAindaNao } from '../virada/lancamento';
 
 export const CHAT_USERS = {
   bruno: { name: 'Bruno' },
@@ -58,8 +59,12 @@ export const authFromToken = (token: string | undefined): ChatAuth | null => {
   return null;
 };
 
-// token do aparelho (login) ou o mestre da env
-export const userFromToken = (token: string | undefined): ChatUserId | null => authFromToken(token)?.user ?? null;
+// token do aparelho (login) ou o mestre da env. Antes do lançamento do 2.0 a
+// Luana não passa (sockets, ?k= das mídias): null = não autenticado.
+export const userFromToken = (token: string | undefined): ChatUserId | null => {
+  const user = authFromToken(token)?.user ?? null;
+  return aindaNao(user) ? null : user;
+};
 
 @Injectable()
 export class ChatAuthGuard implements CanActivate {
@@ -68,6 +73,7 @@ export class ChatAuthGuard implements CanActivate {
     const auth: string = req.headers['authorization'] ?? '';
     const found = authFromToken(auth.replace(/^Bearer /, ''));
     if (!found) throw new UnauthorizedException('Link do chat inválido');
+    if (aindaNao(found.user)) throw erroAindaNao(); // 403 { erro: 'ainda não' } até 01/01/2027 00:00 BRT
     req.chatUser = found.user;
     req.chatDeviceId = found.deviceId;
     return true;
