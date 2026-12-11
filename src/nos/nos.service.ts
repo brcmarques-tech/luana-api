@@ -246,6 +246,7 @@ export class NosService {
   private momentOut(m: NosMoment, map: Fotos) {
     return {
       id: m.id,
+      clientId: m.clientId,
       month: m.month,
       day: m.day,
       title: m.title,

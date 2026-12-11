@@ -14,6 +14,8 @@ const MB = 1024 * 1024;
 export const FOTO_MAX = 8 * MB;
 export const MUSICA_MAX = 15 * MB;
 export const THUMB_MAX = 12 * 1024;
+// versão média (~400 px, feita no celular): GET /nos/photos/:id?w=400
+export const MEDIA_MAX = 1 * MB;
 const FOTO_MIMES: Record<string, string> = { 'image/jpeg': 'jpg', 'image/webp': 'webp' };
 // mesmas travas do chat: 120 envios por pessoa por hora
 const FOTOS_POR_HORA = 120;
@@ -29,8 +31,8 @@ export type NosKind = 'photo' | 'place' | 'moment' | 'dream' | 'letter' | 'date'
 @Injectable()
 export class NosFotosService {
   private readonly log = new Logger('Nos');
-  // id → key (a foto nunca muda; apagar tira daqui)
-  private readonly keyCache = new Map<string, string>();
+  // id → arquivos (a foto nunca muda; apagar tira daqui)
+  private readonly fileCache = new Map<string, { key: string; mediumKey: string | null; at: Date }>();
 
   constructor(
     @InjectRepository(NosPhoto) private readonly photos: Repository<NosPhoto>,
@@ -116,8 +118,13 @@ export class NosFotosService {
   async create(user: ChatUserId, body: any) {
     const key = body?.key;
     if (typeof key !== 'string' || !FOTO_KEY_RE.test(key) || !key.startsWith(`nos/${user}/`)) throw bad('foto inválida');
+    const mediumKey = await this.medium(user, key, body?.thumbKey);
     const dup = await this.photos.findOneBy({ key });
-    if (dup) return { photo: this.out(dup) };
+    if (dup) {
+      // reenvio trazendo a versão média que faltava
+      if (mediumKey && !dup.mediumKey) await this.anexaMedia(dup, mediumKey);
+      return { photo: this.out(dup) };
+    }
 
     const width = Number(body?.width);
     const height = Number(body?.height);
@@ -139,41 +146,72 @@ export class NosFotosService {
       throw bad('Foto grande demais: máximo 8 MB');
     }
 
+    const mediumSize = mediumKey ? await this.storage.size(mediumKey) : null;
     let photo: NosPhoto;
     try {
-      photo = await this.photos.save(this.photos.create({ key, createdBy: user, width, height, size, thumb, takenAt }));
+      photo = await this.photos.save(
+        this.photos.create({ key, createdBy: user, width, height, size, thumb, takenAt, mediumKey, mediumSize }),
+      );
     } catch (e) {
       if (!isUniqueViolation(e)) throw e;
       photo = await this.photos.findOneBy({ key });
     }
     await this.uploads.confirm(key).catch(() => undefined);
+    if (photo.mediumKey) await this.uploads.confirm(photo.mediumKey).catch(() => undefined);
     this.notify('photo', photo.id, user);
     return { photo: this.out(photo) };
   }
 
-  // álbum "Nossas fotos": mais novas primeiro, de 60 em 60
-  async list(before: Date | null, limit: number) {
-    const rows = await this.photos.find({
-      where: before ? { createdAt: LessThan(before) } : {},
-      order: { createdAt: 'DESC', id: 'DESC' },
-      take: limit + 1,
-    });
-    return { photos: rows.slice(0, limit).map((p) => this.out(p)), hasMore: rows.length > limit };
+  // thumbKey opcional: 2º arquivo (~400 px, webp/jpg) que o celular gerou e subiu com outro upload-url
+  private async medium(user: ChatUserId, key: string, v: unknown): Promise<string | null> {
+    if (v == null || v === '') return null;
+    if (typeof v !== 'string' || !FOTO_KEY_RE.test(v) || !v.startsWith(`nos/${user}/`) || v === key) throw bad('thumbKey inválida');
+    const size = await this.storage.size(v);
+    if (size == null) throw bad('a versão média (thumbKey) não terminou de subir');
+    if (size > MEDIA_MAX) {
+      await this.storage.remove(v).catch(() => undefined);
+      throw bad('Versão média grande demais: máximo 1 MB');
+    }
+    return v;
   }
 
-  async keyOf(id: string) {
-    const hit = this.keyCache.get(id);
+  private async anexaMedia(p: NosPhoto, mediumKey: string) {
+    const mediumSize = await this.storage.size(mediumKey);
+    await this.photos.update({ id: p.id }, { mediumKey, mediumSize });
+    p.mediumKey = mediumKey;
+    p.mediumSize = mediumSize;
+    this.fileCache.delete(p.id);
+    await this.uploads.confirm(mediumKey).catch(() => undefined);
+  }
+
+  // álbum "Nossas fotos": mais novas primeiro, de 60 em 60 (+ total de fotos)
+  async list(before: Date | null, limit: number) {
+    const [rows, total] = await Promise.all([
+      this.photos.find({
+        where: before ? { createdAt: LessThan(before) } : {},
+        order: { createdAt: 'DESC', id: 'DESC' },
+        take: limit + 1,
+      }),
+      this.photos.count(),
+    ]);
+    return { photos: rows.slice(0, limit).map((p) => this.out(p)), hasMore: rows.length > limit, total };
+  }
+
+  // o que o GET da foto precisa (a foto nunca muda: fica em cache até ser apagada)
+  async fileOf(id: string) {
+    const hit = this.fileCache.get(id);
     if (hit) return hit;
-    const row = await this.photos.findOne({ where: { id }, select: ['id', 'key'] });
+    const row = await this.photos.findOne({ where: { id }, select: ['id', 'key', 'mediumKey', 'takenAt', 'createdAt'] });
     if (!row) return null;
-    if (this.keyCache.size >= 5000) this.keyCache.delete(this.keyCache.keys().next().value);
-    this.keyCache.set(id, row.key);
-    return row.key;
+    const f = { key: row.key, mediumKey: row.mediumKey, at: row.takenAt ?? row.createdAt };
+    if (this.fileCache.size >= 5000) this.fileCache.delete(this.fileCache.keys().next().value);
+    this.fileCache.set(id, f);
+    return f;
   }
 
   // só quem enviou apaga; sai de todo lugar/momento/sonho onde estava
   async remove(user: ChatUserId, id: string) {
-    const p = await this.photos.findOne({ where: { id }, select: ['id', 'key', 'createdBy'] });
+    const p = await this.photos.findOne({ where: { id }, select: ['id', 'key', 'mediumKey', 'createdBy'] });
     if (!p) throw new NotFoundException('foto não encontrada');
     if (p.createdBy !== user) throw new ForbiddenException('Só quem enviou pode apagar essa foto');
 
@@ -197,8 +235,10 @@ export class NosFotosService {
       const ids = (r: any) => (Array.isArray(r?.[0]) ? r[0] : r).map((x: any) => x.id as string);
       return { places: ids(places), moments: ids(moments), dreams: ids(dreams) };
     });
-    this.keyCache.delete(id);
-    this.storage.remove(p.key).catch((e) => this.log.warn(`não consegui apagar ${p.key}: ${(e as Error).message}`));
+    this.fileCache.delete(id);
+    for (const k of [p.key, p.mediumKey].filter(Boolean)) {
+      this.storage.remove(k).catch((e) => this.log.warn(`não consegui apagar ${k}: ${(e as Error).message}`));
+    }
 
     this.notify('photo', id, user);
     for (const x of tocados.places) this.notify('place', x, user);

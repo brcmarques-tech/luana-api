@@ -40,7 +40,7 @@ export class ChatUploadsService {
       this.db
         .query(
           `SELECT (SELECT COALESCE(SUM(media_size), 0) FROM chat_messages WHERE media_key IS NOT NULL AND media_expired = false)
-                + (SELECT COALESCE(SUM(size), 0) FROM nos_photos) AS n`,
+                + (SELECT COALESCE(SUM(size + COALESCE(medium_size, 0)), 0) FROM nos_photos) AS n`,
         )
         .then((r) => Number(r[0]?.n ?? 0)),
       // pedidos ainda não usados nem apagados (os usados no chat já entram em `active`)
@@ -78,7 +78,7 @@ export class ChatUploadsService {
       `SELECT EXISTS (SELECT 1 FROM chat_messages WHERE media_key = $1)
            OR EXISTS (SELECT 1 FROM book_notes WHERE photo_key = $1)
            OR EXISTS (SELECT 1 FROM chat_users WHERE avatar_key = $1)
-           OR EXISTS (SELECT 1 FROM nos_photos WHERE key = $1)
+           OR EXISTS (SELECT 1 FROM nos_photos WHERE key = $1 OR medium_key = $1)
            OR EXISTS (SELECT 1 FROM nos_places WHERE music->>'key' = $1) AS used`,
       [key],
     );

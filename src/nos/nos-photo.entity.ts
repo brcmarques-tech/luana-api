@@ -23,6 +23,13 @@ export class NosPhoto {
   @Column({ type: 'bigint', transformer: { to: (v: number) => v, from: (v: string) => Number(v) } })
   size: number;
 
+  // versão média (~400 px) gerada no CELULAR e enviada num 2º PUT (sem sharp no servidor): GET ?w=400
+  @Column({ name: 'medium_key', type: 'varchar', length: 120, nullable: true, unique: true })
+  mediumKey: string | null;
+
+  @Column({ name: 'medium_size', type: 'int', nullable: true })
+  mediumSize: number | null;
+
   // miniatura em data URL (≤ 12 KB): a lista aparece sem baixar a foto
   @Column({ type: 'text', nullable: true })
   thumb: string | null;

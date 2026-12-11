@@ -22,6 +22,7 @@ import { createReadStream, promises as fs } from 'fs';
 import { ChatAuthGuard, ChatUserId, userFromToken } from '../chat/chat-auth';
 import { ChatStorage } from '../chat/chat-storage';
 import { overLimit } from '../chat/rate-limit';
+import { friendlyName } from '../chat/chat-media.controller';
 import { NosFotosService, MUSICA_KEY_RE } from './nos-fotos.service';
 import { NosService } from './nos.service';
 
@@ -67,11 +68,13 @@ export class NosController {
   }
 
   // arquivo do storage: no R2, 302 para a URL assinada (1 h); local, servido daqui com Range
-  private async servir(key: string, mime: string, req: Request, res: Response) {
+  // filename: ?download=1 → Content-Disposition: attachment (no R2, dentro da URL assinada)
+  private async servir(key: string, mime: string, req: Request, res: Response, filename: string | null = null) {
     if (this.storage.driver === 'r2') {
       res.setHeader('Cache-Control', 'private, max-age=3000');
-      return res.redirect(302, await this.storage.downloadUrl(key, null));
+      return res.redirect(302, await this.storage.downloadUrl(key, filename));
     }
+    if (filename) res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     const path = this.storage.localPath(key);
     const stat = await fs.stat(path).catch(() => null);
     if (!stat?.isFile()) return res.status(404).json({ error: 'não encontrada' });
@@ -128,14 +131,17 @@ export class NosController {
   }
 
   @Get('photos/:id')
-  async photo(@Param('id') id: string, @Req() req: Request, @Res() res: Response) {
+  // ?w=400 → versão média (se o celular mandou; senão a original) · ?download=1 → baixar com nome amigável
+  async photo(@Param('id') id: string, @Query('w') w: string, @Query('download') download: string, @Req() req: Request, @Res() res: Response) {
     const user = userFromReq(req);
     if (!user) throw new UnauthorizedException('Link do chat inválido');
     if (overLimit(`get:${user}`, READS_PER_HOUR)) return res.status(429).json({ error: 'muitas leituras, tenta daqui a pouco' });
     if (!/^[0-9a-f-]{36}$/i.test(id)) return res.status(404).json({ error: 'não encontrada' });
-    const key = await this.fotos.keyOf(id.toLowerCase());
-    if (!key) return res.status(404).json({ error: 'não encontrada' });
-    return this.servir(key, key.endsWith('.webp') ? 'image/webp' : 'image/jpeg', req, res);
+    const f = await this.fotos.fileOf(id.toLowerCase());
+    if (!f) return res.status(404).json({ error: 'não encontrada' });
+    const key = w && Number(w) <= 400 && f.mediumKey ? f.mediumKey : f.key;
+    const mime = key.endsWith('.webp') ? 'image/webp' : 'image/jpeg';
+    return this.servir(key, mime, req, res, download === '1' ? friendlyName(f.at, mime) : null);
   }
 
   @Delete('photos/:id')
