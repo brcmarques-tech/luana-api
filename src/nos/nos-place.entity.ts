@@ -2,7 +2,11 @@ import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, Update
 
 export type NosMusic = { kind: 'nossa'; id: string } | { kind: 'arquivo'; key: string; name: string } | null;
 
-// pino do mapa: um por cidade (country + admin1 + city)
+export type PlaceLevel = 'pais' | 'estado' | 'cidade';
+// nível vem dos campos: só país · país+estado · com cidade
+export const levelOf = (p: { admin1: string; city: string }): PlaceLevel => (p.city ? 'cidade' : p.admin1 ? 'estado' : 'pais');
+
+// pino do mapa: um por país, estado ou cidade (country + admin1 ou '' + city ou '')
 @Entity('nos_places')
 @Index(['country', 'admin1', 'city'], { unique: true })
 export class NosPlace {
@@ -22,7 +26,7 @@ export class NosPlace {
   @Column({ name: 'admin1_name', length: 120, default: '' })
   admin1Name: string;
 
-  @Column({ length: 120 })
+  @Column({ length: 120, default: '' })
   city: string;
 
   @Column({ type: 'double precision' })

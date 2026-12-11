@@ -6,7 +6,7 @@ import { ChatStorage, validClientId } from '../chat/chat-storage';
 import { ChatPushService } from '../chat/chat-push.service';
 import { ChatUploadsService } from '../chat/chat-uploads.service';
 import { NosFotosService, MUSICA_KEY_RE, MUSICA_MAX } from './nos-fotos.service';
-import { NosMusic, NosPlace } from './nos-place.entity';
+import { NosMusic, NosPlace, levelOf } from './nos-place.entity';
 import { NosMoment } from './nos-moment.entity';
 import { NosDream } from './nos-dream.entity';
 import { LETTER_WHEN, LetterWhen, NosLetter } from './nos-letter.entity';
@@ -77,6 +77,7 @@ export class NosService {
   private placeBase(p: NosPlace) {
     return {
       id: p.id,
+      level: levelOf(p),
       country: p.country,
       countryName: p.countryName,
       admin1: p.admin1,
@@ -118,14 +119,14 @@ export class NosService {
     return { place: await this.placeFull(await this.getPlace(id)) };
   }
 
-  // idempotente por country + admin1 + city
+  // idempotente por (country, admin1 ou '', city ou ''); nível: país, estado ou cidade
   async createPlace(user: ChatUserId, body: any) {
     const country = typeof body?.country === 'string' ? body.country.trim().toUpperCase() : '';
     if (!/^[A-Z]{2}$/.test(country)) throw bad('country precisa ser o código ISO de 2 letras (ex.: BR)');
     const countryName = texto(body?.countryName, 'countryName', TITULO_MAX, true);
     const admin1 = texto(body?.admin1, 'admin1', TITULO_MAX) ?? '';
     const admin1Name = texto(body?.admin1Name, 'admin1Name', TITULO_MAX) ?? admin1;
-    const city = texto(body?.city, 'city', TITULO_MAX, true);
+    const city = texto(body?.city, 'city', TITULO_MAX) ?? '';
     const lat = body?.lat;
     const lng = body?.lng;
     if (typeof lat !== 'number' || !Number.isFinite(lat) || lat < -90 || lat > 90) throw bad('lat inválida (-90 a 90)');
@@ -170,29 +171,44 @@ export class NosService {
     if (!r[0]?.used) await this.storage.remove(key).catch((e) => this.log.warn(`não consegui apagar ${key}: ${(e as Error).message}`));
   }
 
+  // PUT do lugar: trava a linha (FOR UPDATE) e grava SÓ os campos enviados.
+  // photoIds = nova ORDEM: as enviadas vêm primeiro (as novas entram), as que NÃO vieram continuam, no fim.
+  // Lista velha nunca apaga foto; tirar é DELETE /places/:id/photos/:photoId ou photoIdsExact: true (substitui tudo).
   async updatePlace(user: ChatUserId, id: string, body: any) {
-    const p = await this.getPlace(id);
-    const oldKey = p.music?.kind === 'arquivo' ? p.music.key : undefined;
-    if (tem(body, 'title')) p.title = texto(body.title, 'title', TITULO_MAX);
-    if (tem(body, 'text')) p.text = texto(body.text, 'text', TEXTO_MAX);
-    if (tem(body, 'music')) p.music = await this.musica(body.music);
-    if (tem(body, 'photoIds')) {
-      const ids = await this.fotosOk(body.photoIds);
-      if (ids.length > FOTOS_POR_LUGAR) throw bad(`No máximo ${FOTOS_POR_LUGAR} fotos por lugar`);
-      p.photoIds = ids;
-      if (p.coverPhotoId && !ids.includes(p.coverPhotoId)) p.coverPhotoId = null;
-    }
-    if (tem(body, 'coverPhotoId')) {
-      const c = body.coverPhotoId;
-      if (c == null || c === '') p.coverPhotoId = null;
-      else {
-        const [cid] = await this.fotosOk([c]);
-        // capa que não estava no lugar entra no fim
-        if (!p.photoIds.includes(cid)) p.photoIds = [...p.photoIds, cid];
-        p.coverPhotoId = cid;
+    // validação (pode ir ao storage) antes de abrir a transação
+    const patch: Partial<NosPlace> = {};
+    if (tem(body, 'title')) patch.title = texto(body.title, 'title', TITULO_MAX);
+    if (tem(body, 'text')) patch.text = texto(body.text, 'text', TEXTO_MAX);
+    if (tem(body, 'music')) patch.music = await this.musica(body.music);
+    const ordem = tem(body, 'photoIds') ? await this.fotosOk(body.photoIds) : undefined;
+    const exato = body?.photoIdsExact === true;
+    let capa: string | null | undefined;
+    if (tem(body, 'coverPhotoId')) capa = body.coverPhotoId == null || body.coverPhotoId === '' ? null : (await this.fotosOk([body.coverPhotoId]))[0];
+
+    const oldKey = await this.db.transaction(async (m) => {
+      const p = await m.getRepository(NosPlace).findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
+      if (!p) throw new NotFoundException('lugar não encontrado');
+      let photoIds = p.photoIds;
+      let cover = p.coverPhotoId;
+      if (ordem) {
+        photoIds = exato ? ordem : [...ordem, ...p.photoIds.filter((x) => !ordem.includes(x))];
+        if (cover && !photoIds.includes(cover)) cover = null;
       }
-    }
-    const saved = await this.places.save(p);
+      if (capa !== undefined) {
+        // capa que não estava no lugar entra no fim
+        if (capa && !photoIds.includes(capa)) photoIds = [...photoIds, capa];
+        cover = capa;
+      }
+      if (photoIds.length > FOTOS_POR_LUGAR) throw bad(`No máximo ${FOTOS_POR_LUGAR} fotos por lugar`);
+      if (ordem || capa !== undefined) {
+        patch.photoIds = photoIds;
+        patch.coverPhotoId = cover;
+      }
+      if (Object.keys(patch).length) await m.update(NosPlace, { id }, patch);
+      return p.music?.kind === 'arquivo' ? p.music.key : undefined;
+    });
+
+    const saved = await this.getPlace(id);
     const newKey = saved.music?.kind === 'arquivo' ? saved.music.key : undefined;
     if (newKey) await this.uploads.confirm(newKey).catch(() => undefined);
     if (oldKey && oldKey !== newKey) await this.soltarMusica(oldKey);
@@ -203,18 +219,17 @@ export class NosService {
   async addPlacePhoto(user: ChatUserId, id: string, photoId: unknown) {
     if (!uuidOk(photoId)) throw bad('photoId inválido');
     const pid = photoId.toLowerCase();
-    const p = await this.getPlace(id);
     await this.fotos.assertExist([pid]);
-    if (!p.photoIds.includes(pid)) {
-      if (p.photoIds.length >= FOTOS_POR_LUGAR) throw bad(`No máximo ${FOTOS_POR_LUGAR} fotos por lugar`);
-      // atômico: dois aparelhos adicionando ao mesmo tempo não se atropelam
-      await this.db.query(
-        `UPDATE nos_places SET photo_ids = array_append(photo_ids, $2::uuid), updated_at = now() WHERE id = $1 AND NOT ($2::uuid = ANY(photo_ids))`,
-        [id, pid],
-      );
-      this.fotos.notify('place', id, user);
-    }
-    return this.place(id);
+    // um comando só: atômico contra outros POST/PUT/DELETE no mesmo lugar
+    const r = await this.db.query(
+      `UPDATE nos_places SET photo_ids = array_append(photo_ids, $2::uuid), updated_at = now()
+        WHERE id = $1 AND NOT ($2::uuid = ANY(photo_ids)) AND cardinality(photo_ids) < $3 RETURNING id`,
+      [id, pid, FOTOS_POR_LUGAR],
+    );
+    const p = await this.getPlace(id);
+    if (!r[1] && !p.photoIds.includes(pid)) throw bad(`No máximo ${FOTOS_POR_LUGAR} fotos por lugar`);
+    if (r[1]) this.fotos.notify('place', id, user);
+    return { place: await this.placeFull(p) };
   }
 
   async removePlacePhoto(user: ChatUserId, id: string, photoId: string) {
@@ -302,19 +317,24 @@ export class NosService {
     return { moment: await this.momentFull(m) };
   }
 
+  // trava a linha e grava só o que veio (PUT de texto não sobrescreve fotos mexidas ao mesmo tempo)
   async updateMoment(user: ChatUserId, id: string, body: any) {
-    const m = await this.moments.findOneBy({ id });
-    if (!m) throw new NotFoundException('momento não encontrado');
-    if (tem(body, 'month')) m.month = mes(body.month);
-    if (tem(body, 'day')) m.day = dia(body.day, m.month);
-    else if (m.day != null) m.day = dia(m.day, m.month); // mudou o mês: o dia ainda cabe?
-    if (tem(body, 'title')) m.title = texto(body.title, 'title', TITULO_MAX, true);
-    if (tem(body, 'text')) m.text = texto(body.text, 'text', TEXTO_MAX);
-    if (tem(body, 'photoIds')) m.photoIds = await this.fotosOk(body.photoIds);
-    if (tem(body, 'placeId')) m.placeId = await this.placeOk(body.placeId);
-    const saved = await this.moments.save(m);
+    const patch: Partial<NosMoment> = {};
+    if (tem(body, 'title')) patch.title = texto(body.title, 'title', TITULO_MAX, true);
+    if (tem(body, 'text')) patch.text = texto(body.text, 'text', TEXTO_MAX);
+    if (tem(body, 'photoIds')) patch.photoIds = await this.fotosOk(body.photoIds);
+    if (tem(body, 'placeId')) patch.placeId = await this.placeOk(body.placeId);
+    await this.db.transaction(async (m) => {
+      const cur = await m.getRepository(NosMoment).findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
+      if (!cur) throw new NotFoundException('momento não encontrado');
+      const month = tem(body, 'month') ? mes(body.month) : cur.month;
+      if (tem(body, 'month')) patch.month = month;
+      if (tem(body, 'day')) patch.day = dia(body.day, month);
+      else if (tem(body, 'month') && cur.day != null) patch.day = dia(cur.day, month); // o dia ainda cabe no mês novo?
+      if (Object.keys(patch).length) await m.update(NosMoment, { id }, patch);
+    });
     this.fotos.notify('moment', id, user);
-    return { moment: await this.momentFull(saved) };
+    return { moment: await this.momentFull(await this.moments.findOneBy({ id })) };
   }
 
   async deleteMoment(user: ChatUserId, id: string) {
@@ -383,24 +403,22 @@ export class NosService {
   }
 
   async updateDream(user: ChatUserId, id: string, body: any) {
-    const d = await this.getDream(id);
-    if (tem(body, 'title')) d.title = texto(body.title, 'title', TITULO_MAX, true);
-    if (tem(body, 'text')) d.text = texto(body.text, 'text', TEXTO_MAX);
-    if (tem(body, 'emoji')) d.emoji = emoji(body.emoji);
-    if (tem(body, 'photoIds')) d.photoIds = await this.fotosOk(body.photoIds);
-    if (tem(body, 'placeId')) d.placeId = await this.placeOk(body.placeId);
-    // done: true pelo PUT = mesmo que /done; false desmarca (o momento criado fica na linha do tempo)
-    if (tem(body, 'done') && body.done === true && !d.done) {
-      await this.dreams.save(d);
-      return { dream: (await this.doneDream(user, id, {})).dream };
+    const patch: Partial<NosDream> = {};
+    if (tem(body, 'title')) patch.title = texto(body.title, 'title', TITULO_MAX, true);
+    if (tem(body, 'text')) patch.text = texto(body.text, 'text', TEXTO_MAX);
+    if (tem(body, 'emoji')) patch.emoji = emoji(body.emoji);
+    if (tem(body, 'photoIds')) patch.photoIds = await this.fotosOk(body.photoIds);
+    if (tem(body, 'placeId')) patch.placeId = await this.placeOk(body.placeId);
+    // done: false desmarca (o momento criado fica na linha do tempo); done: true = mesmo que /done
+    if (tem(body, 'done') && body.done === false) Object.assign(patch, { done: false, doneAt: null });
+    const r = Object.keys(patch).length ? await this.dreams.update({ id }, patch) : null;
+    if (r && !r.affected) throw new NotFoundException('sonho não encontrado');
+    if (tem(body, 'done') && body.done === true) {
+      const d = await this.getDream(id);
+      if (!d.done) return { dream: (await this.doneDream(user, id, {})).dream };
     }
-    if (tem(body, 'done') && body.done === false) {
-      d.done = false;
-      d.doneAt = null;
-    }
-    const saved = await this.dreams.save(d);
     this.fotos.notify('dream', id, user);
-    return { dream: await this.dreamFull(saved) };
+    return { dream: await this.dreamFull(await this.getDream(id)) };
   }
 
   async deleteDream(user: ChatUserId, id: string) {
@@ -410,22 +428,26 @@ export class NosService {
     return { ok: true };
   }
 
-  // cumpriu: marca e cria (ou atualiza) o momento do mês de doneAt
+  // cumpriu: marca e cria (ou atualiza) o momento do mês de doneAt (linha travada durante tudo)
   async doneDream(user: ChatUserId, id: string, body: any) {
-    const d = await this.getDream(id);
-    if (tem(body, 'photoIds')) d.photoIds = await this.fotosOk(body.photoIds);
-    if (tem(body, 'placeId')) d.placeId = await this.placeOk(body.placeId);
-    d.doneAt = dataIso(body?.doneAt, 'doneAt') ?? d.doneAt ?? new Date();
-    d.done = true;
-    const { month, day } = mesDiaSP(d.doneAt);
-    const clientId = `sonho_${d.id}`;
+    const photoIds = tem(body, 'photoIds') ? await this.fotosOk(body.photoIds) : undefined;
+    const placeId = tem(body, 'placeId') ? await this.placeOk(body.placeId) : undefined;
+    const doneAtBody = dataIso(body?.doneAt, 'doneAt');
 
-    const moment = await this.db.transaction(async (m) => {
-      await m.getRepository(NosDream).save(d);
+    const { d, moment } = await this.db.transaction(async (m) => {
+      const d = await m.getRepository(NosDream).findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
+      if (!d) throw new NotFoundException('sonho não encontrado');
+      if (photoIds) d.photoIds = photoIds;
+      if (placeId !== undefined) d.placeId = placeId;
+      d.doneAt = doneAtBody ?? d.doneAt ?? new Date();
+      d.done = true;
+      await m.update(NosDream, { id }, { photoIds: d.photoIds, placeId: d.placeId, doneAt: d.doneAt, done: true });
+      const { month, day } = mesDiaSP(d.doneAt);
+      const clientId = `sonho_${d.id}`;
       const repo = m.getRepository(NosMoment);
-      const mo = (await repo.findOneBy({ clientId })) ?? repo.create({ clientId, createdBy: user });
+      const mo = (await repo.findOne({ where: { clientId }, lock: { mode: 'pessimistic_write' } })) ?? repo.create({ clientId, createdBy: user });
       Object.assign(mo, { month, day, title: d.title, text: d.text, photoIds: d.photoIds, placeId: d.placeId });
-      return repo.save(mo);
+      return { d, moment: await repo.save(mo) };
     });
     this.fotos.notify('dream', d.id, user);
     this.fotos.notify('moment', moment.id, user);
