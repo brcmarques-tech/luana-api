@@ -1,5 +1,6 @@
 import { ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { DataSource, IsNull, Repository } from 'typeorm';
 import { CHAT_USERS, ChatUserId, otherUser } from '../chat/chat-auth';
 import { ChatStorage, validClientId } from '../chat/chat-storage';
@@ -14,6 +15,7 @@ import { DATE_KINDS, DateKind, NosDate } from './nos-date.entity';
 import {
   TEXTO_MAX,
   TITULO_MAX,
+  abreEm,
   bad,
   dataIso,
   dia,
@@ -467,9 +469,16 @@ export class NosService {
       whenText: l.whenText,
       title: l.title,
       text: l.fromUser === viewer || l.openedAt ? l.text : null,
+      opensAt: l.opensAt,
       openedAt: l.openedAt,
       createdAt: l.createdAt,
     };
+  }
+
+  // push das cartas (CARTAS_PUSH_DRY=1: só no log, para teste local)
+  private avisarCarta(to: ChatUserId, note: { title: string; body: string; tag: string; url: string }) {
+    if (process.env.CARTAS_PUSH_DRY === '1') return this.log.log(`[dry] push para ${to}: ${note.title} · ${note.body}`);
+    void this.push.notifyText(to, note);
   }
 
   async listLetters(user: ChatUserId) {
@@ -477,7 +486,8 @@ export class NosService {
       this.letters.find({ where: { toUser: user }, order: { createdAt: 'DESC' } }),
       this.letters.find({ where: { fromUser: user }, order: { createdAt: 'DESC' } }),
     ]);
-    return { para_mim: para.map((l) => this.letterOut(l, user)), minhas: minhas.map((l) => this.letterOut(l, user)) };
+    // now: hora do servidor (a tela conta o tempo por ela, não pelo relógio do celular)
+    return { para_mim: para.map((l) => this.letterOut(l, user)), minhas: minhas.map((l) => this.letterOut(l, user)), now: new Date().toISOString() };
   }
 
   private quando(v: unknown): LetterWhen {
@@ -501,6 +511,7 @@ export class NosService {
       whenText: texto(body?.whenText, 'whenText', TITULO_MAX),
       title: texto(body?.title, 'title', TITULO_MAX, true),
       text: texto(body?.text, 'text', TEXTO_MAX, true),
+      opensAt: abreEm(body?.opensAt),
     };
     let l: NosLetter;
     try {
@@ -523,10 +534,20 @@ export class NosService {
     const l = await this.getLetter(id);
     if (l.toUser !== user) throw new ForbiddenException('Só quem recebeu pode abrir a carta');
     if (!l.openedAt) {
+      // trava de hora: vale a hora do servidor, nunca a do celular
+      const agora = new Date();
+      if (l.opensAt && l.opensAt > agora) {
+        throw new ForbiddenException({ statusCode: 403, error: 'ainda não', opensAt: l.opensAt.toISOString(), now: agora.toISOString() });
+      }
       // atômico: abrir em dois aparelhos ao mesmo tempo avisa uma vez só
-      const r = await this.letters.update({ id, openedAt: IsNull() }, { openedAt: new Date() });
+      const r = await this.letters
+        .createQueryBuilder()
+        .update()
+        .set({ openedAt: agora })
+        .where('id = :id AND opened_at IS NULL AND (abre_em IS NULL OR abre_em <= :agora)', { id, agora })
+        .execute();
       if (r.affected) {
-        void this.push.notifyText(l.fromUser as ChatUserId, {
+        this.avisarCarta(l.fromUser as ChatUserId, {
           title: CHAT_USERS[user].name,
           body: `${CHAT_USERS[user].name} abriu sua carta 💌 "${l.title.slice(0, 80)}"`,
           tag: `carta-${l.id}`,
@@ -551,10 +572,18 @@ export class NosService {
     if (tem(body, 'whenText')) l.whenText = texto(body.whenText, 'whenText', TITULO_MAX);
     if (tem(body, 'title')) l.title = texto(body.title, 'title', TITULO_MAX, true);
     if (tem(body, 'text')) l.text = texto(body.text, 'text', TEXTO_MAX, true);
+    if (tem(body, 'opensAt')) {
+      // mandar a mesma hora de volta não revalida (ela pode já estar a menos de 5 min)
+      const igual = body.opensAt == null || body.opensAt === '' ? !l.opensAt : !!l.opensAt && new Date(String(body.opensAt)).getTime() === l.opensAt.getTime();
+      if (!igual) {
+        l.opensAt = abreEm(body.opensAt);
+        l.opensNotifiedAt = null;
+      }
+    }
     // só grava se continuar fechada (ela pode ter aberto no meio)
     const r = await this.letters.update(
       { id, openedAt: IsNull() },
-      { when: l.when, whenText: l.whenText, title: l.title, text: l.text },
+      { when: l.when, whenText: l.whenText, title: l.title, text: l.text, opensAt: l.opensAt, opensNotifiedAt: l.opensNotifiedAt },
     );
     if (!r.affected) throw new ConflictException('A carta já foi aberta: não dá mais para mudar');
     this.fotos.notify('letter', id, user);
@@ -567,6 +596,31 @@ export class NosService {
     if (!r.affected) throw new ConflictException('A carta já foi aberta: não dá mais para apagar');
     this.fotos.notify('letter', id, user);
     return { ok: true };
+  }
+
+  // push "pode ser aberta agora": a cada minuto; a coluna aviso_abre_em é a trava (nunca repete, mesmo com 2 instâncias)
+  @Cron(CronExpression.EVERY_MINUTE)
+  async avisarCartasQueAbrem(agora = new Date()) {
+    try {
+      const res = await this.db.query(
+        `UPDATE nos_letters SET aviso_abre_em = $1
+          WHERE abre_em IS NOT NULL AND abre_em <= $1 AND aviso_abre_em IS NULL AND opened_at IS NULL
+          RETURNING id, from_user, to_user`,
+        [agora],
+      );
+      const linhas = (Array.isArray(res?.[0]) ? res[0] : res) as Array<{ id: string; from_user: string; to_user: string }>;
+      for (const c of linhas) {
+        this.avisarCarta(c.to_user as ChatUserId, {
+          title: 'Cartas 💌',
+          body: `💌 uma carta d${c.from_user === 'luana' ? 'a' : 'o'} ${CHAT_USERS[c.from_user as ChatUserId]?.name ?? c.from_user} pode ser aberta agora`,
+          tag: `carta-abre-${c.id}`,
+          url: '/?aba=cartas',
+        });
+        this.fotos.notify('letter', c.id, c.from_user as ChatUserId);
+      }
+    } catch (e) {
+      this.log.warn(`aviso das cartas falhou: ${(e as Error).message}`);
+    }
   }
 
   // ===================== datas =====================

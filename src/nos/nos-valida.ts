@@ -53,6 +53,20 @@ export function dataIso(v: unknown, campo: string): Date | null {
   return d;
 }
 
+// "abre em": daqui a pelo menos 5 min (CARTAS_ABRE_MIN_S só para teste local) e no máximo 30 anos
+const ABRE_MAX_MS = 30 * 365.25 * 864e5;
+export function abreEm(v: unknown, agora = new Date()): Date | null {
+  const d = dataIso(v, 'opensAt');
+  if (!d) return null;
+  const env = process.env.CARTAS_ABRE_MIN_S;
+  const minS = env && Number(env) >= 0 ? Number(env) : 300;
+  const ms = d.getTime() - agora.getTime();
+  const n = Math.max(1, Math.round(minS / 60));
+  if (ms < minS * 1000) throw bad(`A hora de abrir precisa ser daqui a pelo menos ${n} ${n === 1 ? 'minuto' : 'minutos'}`);
+  if (ms > ABRE_MAX_MS) throw bad('A hora de abrir passa de 30 anos');
+  return d;
+}
+
 const MES_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
 export function mes(v: unknown): string {
   if (typeof v !== 'string' || !MES_RE.test(v)) throw bad("month inválido (use 'YYYY-MM')");

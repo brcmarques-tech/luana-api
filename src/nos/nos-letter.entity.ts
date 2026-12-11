@@ -7,6 +7,7 @@ export type LetterWhen = (typeof LETTER_WHEN)[number];
 @Entity('nos_letters')
 @Index(['toUser', 'createdAt'])
 @Index(['fromUser', 'createdAt'])
+@Index(['opensAt'])
 export class NosLetter {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -31,6 +32,14 @@ export class NosLetter {
 
   @Column({ type: 'text' })
   text: string;
+
+  // "só pode abrir a partir de…" (hora do servidor); null = abre quando quiser
+  @Column({ name: 'abre_em', type: 'timestamptz', nullable: true })
+  opensAt: Date | null;
+
+  // quando o push "pode ser aberta agora" saiu (trava para nunca repetir)
+  @Column({ name: 'aviso_abre_em', type: 'timestamptz', nullable: true })
+  opensNotifiedAt: Date | null;
 
   @Column({ name: 'opened_at', type: 'timestamptz', nullable: true })
   openedAt: Date | null;
