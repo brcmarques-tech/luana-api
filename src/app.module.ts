@@ -15,6 +15,7 @@ import { ListasModule } from './listas/listas.module';
 import { LembrancasModule } from './lembrancas/lembrancas.module';
 import { AdoisModule } from './adois/adois.module';
 import { JogamosModule } from './jogamos/jogamos.module';
+import { UsoModule } from './uso/uso.module';
 import { HealthController } from './health.controller';
 
 @Module({
@@ -54,6 +55,7 @@ import { HealthController } from './health.controller';
     ListasModule,
     LembrancasModule,
     AdoisModule,
+    UsoModule,
   ],
   controllers: [HealthController],
 })
