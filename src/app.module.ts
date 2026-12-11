@@ -13,6 +13,7 @@ import { CallsModule } from './calls/calls.module';
 import { NosModule } from './nos/nos.module';
 import { ListasModule } from './listas/listas.module';
 import { LembrancasModule } from './lembrancas/lembrancas.module';
+import { AdoisModule } from './adois/adois.module';
 import { JogamosModule } from './jogamos/jogamos.module';
 import { HealthController } from './health.controller';
 
@@ -52,6 +53,7 @@ import { HealthController } from './health.controller';
     JogamosModule,
     ListasModule,
     LembrancasModule,
+    AdoisModule,
   ],
   controllers: [HealthController],
 })
