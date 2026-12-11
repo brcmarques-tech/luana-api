@@ -11,6 +11,7 @@ import { ChatModule } from './chat/chat.module';
 import { BooksModule } from './books/books.module';
 import { CallsModule } from './calls/calls.module';
 import { NosModule } from './nos/nos.module';
+import { LembrancasModule } from './lembrancas/lembrancas.module';
 import { HealthController } from './health.controller';
 
 @Module({
@@ -46,6 +47,7 @@ import { HealthController } from './health.controller';
     BooksModule,
     CallsModule,
     NosModule,
+    LembrancasModule,
   ],
   controllers: [HealthController],
 })
