@@ -1,0 +1,627 @@
+import { ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { DataSource, IsNull, Repository } from 'typeorm';
+import { CHAT_USERS, ChatUserId, otherUser } from '../chat/chat-auth';
+import { ChatStorage, validClientId } from '../chat/chat-storage';
+import { ChatPushService } from '../chat/chat-push.service';
+import { ChatUploadsService } from '../chat/chat-uploads.service';
+import { NosFotosService, MUSICA_KEY_RE, MUSICA_MAX } from './nos-fotos.service';
+import { NosMusic, NosPlace } from './nos-place.entity';
+import { NosMoment } from './nos-moment.entity';
+import { NosDream } from './nos-dream.entity';
+import { LETTER_WHEN, LetterWhen, NosLetter } from './nos-letter.entity';
+import { DATE_KINDS, DateKind, NosDate } from './nos-date.entity';
+import {
+  TEXTO_MAX,
+  TITULO_MAX,
+  bad,
+  dataIso,
+  dia,
+  diaIso,
+  emoji,
+  idsDeFotos,
+  isUniqueViolation,
+  mes,
+  mesDiaSP,
+  tem,
+  texto,
+  uuidOk,
+} from './nos-valida';
+
+type Foto = ReturnType<NosFotosService['out']>;
+type Fotos = Map<string, Foto>;
+
+export const MUSICAS_NOSSAS = ['antes-do-primeiro-beijo', 'kimi-datta', 'cetait-toi', 'neoyeosseo', 'eto-ty'];
+const FOTOS_POR_LUGAR = 500;
+
+const fotosDe = (ids: string[], map: Fotos) => ids.map((id) => map.get(id)).filter(Boolean) as Foto[];
+
+// semente das datas (quando a lista está vazia)
+const SEMENTE: Array<Pick<NosDate, 'clientId' | 'title' | 'date' | 'kind' | 'yearly' | 'emoji'>> = [
+  { clientId: 'semente_namoro', title: 'Começamos a namorar', date: '2025-06-17', kind: 'namoro', yearly: true, emoji: '💕' },
+  { clientId: 'semente_noivado', title: 'Noivado', date: '2025-12-25', kind: 'noivado', yearly: true, emoji: '💍' },
+];
+
+@Injectable()
+export class NosService {
+  private readonly log = new Logger('Nos');
+
+  constructor(
+    @InjectRepository(NosPlace) private readonly places: Repository<NosPlace>,
+    @InjectRepository(NosMoment) private readonly moments: Repository<NosMoment>,
+    @InjectRepository(NosDream) private readonly dreams: Repository<NosDream>,
+    @InjectRepository(NosLetter) private readonly letters: Repository<NosLetter>,
+    @InjectRepository(NosDate) private readonly dates: Repository<NosDate>,
+    private readonly db: DataSource,
+    private readonly fotos: NosFotosService,
+    private readonly storage: ChatStorage,
+    private readonly uploads: ChatUploadsService,
+    private readonly push: ChatPushService,
+  ) {}
+
+  private async placeOk(v: unknown): Promise<string | null> {
+    if (v == null || v === '') return null;
+    if (!uuidOk(v)) throw bad('placeId inválido');
+    if (!(await this.places.exist({ where: { id: v } }))) throw bad('Esse lugar não existe mais');
+    return v;
+  }
+
+  private async fotosOk(v: unknown) {
+    const ids = idsDeFotos(v);
+    await this.fotos.assertExist(ids);
+    return ids;
+  }
+
+  // ===================== lugares =====================
+
+  private placeBase(p: NosPlace) {
+    return {
+      id: p.id,
+      country: p.country,
+      countryName: p.countryName,
+      admin1: p.admin1,
+      admin1Name: p.admin1Name,
+      city: p.city,
+      lat: p.lat,
+      lng: p.lng,
+      title: p.title,
+      text: p.text,
+      music: p.music,
+      coverPhotoId: p.coverPhotoId,
+      createdBy: p.createdBy,
+      updatedAt: p.updatedAt,
+    };
+  }
+
+  private async placeFull(p: NosPlace) {
+    const map = await this.fotos.load(p.photoIds);
+    return { ...this.placeBase(p), photos: fotosDe(p.photoIds, map) };
+  }
+
+  private async getPlace(id: string) {
+    const p = await this.places.findOneBy({ id });
+    if (!p) throw new NotFoundException('lugar não encontrado');
+    return p;
+  }
+
+  // pinos do mapa: só a capa (todas as capas numa consulta)
+  async listPlaces() {
+    const rows = await this.places.find({ order: { updatedAt: 'DESC' } });
+    const coverOf = (p: NosPlace) => p.coverPhotoId ?? p.photoIds[0] ?? null;
+    const map = await this.fotos.load(rows.map(coverOf).filter(Boolean) as string[]);
+    return {
+      places: rows.map((p) => ({ ...this.placeBase(p), photoCount: p.photoIds.length, cover: map.get(coverOf(p)) ?? null })),
+    };
+  }
+
+  async place(id: string) {
+    return { place: await this.placeFull(await this.getPlace(id)) };
+  }
+
+  // idempotente por country + admin1 + city
+  async createPlace(user: ChatUserId, body: any) {
+    const country = typeof body?.country === 'string' ? body.country.trim().toUpperCase() : '';
+    if (!/^[A-Z]{2}$/.test(country)) throw bad('country precisa ser o código ISO de 2 letras (ex.: BR)');
+    const countryName = texto(body?.countryName, 'countryName', TITULO_MAX, true);
+    const admin1 = texto(body?.admin1, 'admin1', TITULO_MAX) ?? '';
+    const admin1Name = texto(body?.admin1Name, 'admin1Name', TITULO_MAX) ?? admin1;
+    const city = texto(body?.city, 'city', TITULO_MAX, true);
+    const lat = body?.lat;
+    const lng = body?.lng;
+    if (typeof lat !== 'number' || !Number.isFinite(lat) || lat < -90 || lat > 90) throw bad('lat inválida (-90 a 90)');
+    if (typeof lng !== 'number' || !Number.isFinite(lng) || lng < -180 || lng > 180) throw bad('lng inválida (-180 a 180)');
+
+    const r = await this.places
+      .createQueryBuilder()
+      .insert()
+      .into(NosPlace)
+      .values({ country, countryName, admin1, admin1Name, city, lat, lng, createdBy: user, music: null })
+      .orIgnore()
+      .returning(['id'])
+      .execute();
+    const p = await this.places.findOneBy({ country, admin1, city });
+    if (r.raw?.length) this.fotos.notify('place', p.id, user);
+    return { place: await this.placeFull(p) };
+  }
+
+  private async musica(v: unknown): Promise<NosMusic> {
+    if (v == null) return null;
+    if (typeof v !== 'object') throw bad('music inválida');
+    const m = v as any;
+    if (m.kind === 'nossa') {
+      if (!MUSICAS_NOSSAS.includes(m.id)) throw bad('Essa música nossa não existe');
+      return { kind: 'nossa', id: m.id };
+    }
+    if (m.kind === 'arquivo') {
+      if (typeof m.key !== 'string' || !MUSICA_KEY_RE.test(m.key)) throw bad('Arquivo de música inválido');
+      const name = texto(m.name, 'nome da música', TITULO_MAX) ?? 'Música';
+      const size = await this.storage.size(m.key);
+      if (size == null) throw bad('a música não terminou de subir');
+      if (size > MUSICA_MAX) throw bad('Música grande demais: máximo 15 MB');
+      return { kind: 'arquivo', key: m.key, name };
+    }
+    throw bad("music.kind precisa ser 'nossa' ou 'arquivo'");
+  }
+
+  // mp3 que nenhum lugar usa mais sai do storage
+  private async soltarMusica(key: string | undefined) {
+    if (!key) return;
+    const r = await this.db.query(`SELECT EXISTS (SELECT 1 FROM nos_places WHERE music->>'key' = $1) AS used`, [key]);
+    if (!r[0]?.used) await this.storage.remove(key).catch((e) => this.log.warn(`não consegui apagar ${key}: ${(e as Error).message}`));
+  }
+
+  async updatePlace(user: ChatUserId, id: string, body: any) {
+    const p = await this.getPlace(id);
+    const oldKey = p.music?.kind === 'arquivo' ? p.music.key : undefined;
+    if (tem(body, 'title')) p.title = texto(body.title, 'title', TITULO_MAX);
+    if (tem(body, 'text')) p.text = texto(body.text, 'text', TEXTO_MAX);
+    if (tem(body, 'music')) p.music = await this.musica(body.music);
+    if (tem(body, 'photoIds')) {
+      const ids = await this.fotosOk(body.photoIds);
+      if (ids.length > FOTOS_POR_LUGAR) throw bad(`No máximo ${FOTOS_POR_LUGAR} fotos por lugar`);
+      p.photoIds = ids;
+      if (p.coverPhotoId && !ids.includes(p.coverPhotoId)) p.coverPhotoId = null;
+    }
+    if (tem(body, 'coverPhotoId')) {
+      const c = body.coverPhotoId;
+      if (c == null || c === '') p.coverPhotoId = null;
+      else {
+        const [cid] = await this.fotosOk([c]);
+        // capa que não estava no lugar entra no fim
+        if (!p.photoIds.includes(cid)) p.photoIds = [...p.photoIds, cid];
+        p.coverPhotoId = cid;
+      }
+    }
+    const saved = await this.places.save(p);
+    const newKey = saved.music?.kind === 'arquivo' ? saved.music.key : undefined;
+    if (newKey) await this.uploads.confirm(newKey).catch(() => undefined);
+    if (oldKey && oldKey !== newKey) await this.soltarMusica(oldKey);
+    this.fotos.notify('place', id, user);
+    return { place: await this.placeFull(saved) };
+  }
+
+  async addPlacePhoto(user: ChatUserId, id: string, photoId: unknown) {
+    if (!uuidOk(photoId)) throw bad('photoId inválido');
+    const pid = photoId.toLowerCase();
+    const p = await this.getPlace(id);
+    await this.fotos.assertExist([pid]);
+    if (!p.photoIds.includes(pid)) {
+      if (p.photoIds.length >= FOTOS_POR_LUGAR) throw bad(`No máximo ${FOTOS_POR_LUGAR} fotos por lugar`);
+      // atômico: dois aparelhos adicionando ao mesmo tempo não se atropelam
+      await this.db.query(
+        `UPDATE nos_places SET photo_ids = array_append(photo_ids, $2::uuid), updated_at = now() WHERE id = $1 AND NOT ($2::uuid = ANY(photo_ids))`,
+        [id, pid],
+      );
+      this.fotos.notify('place', id, user);
+    }
+    return this.place(id);
+  }
+
+  async removePlacePhoto(user: ChatUserId, id: string, photoId: string) {
+    await this.getPlace(id);
+    await this.db.query(
+      `UPDATE nos_places SET photo_ids = array_remove(photo_ids, $2::uuid), cover_photo_id = NULLIF(cover_photo_id, $2::uuid), updated_at = now()
+        WHERE id = $1 AND ($2::uuid = ANY(photo_ids) OR cover_photo_id = $2::uuid)`,
+      [id, photoId],
+    );
+    this.fotos.notify('place', id, user);
+    return this.place(id);
+  }
+
+  // apaga só o lugar: as fotos continuam no álbum; momentos/sonhos perdem o vínculo
+  async deletePlace(user: ChatUserId, id: string) {
+    const p = await this.getPlace(id);
+    await this.db.transaction(async (m) => {
+      await m.query(`UPDATE nos_moments SET place_id = NULL WHERE place_id = $1`, [id]);
+      await m.query(`UPDATE nos_dreams SET place_id = NULL WHERE place_id = $1`, [id]);
+      await m.query(`DELETE FROM nos_places WHERE id = $1`, [id]);
+    });
+    if (p.music?.kind === 'arquivo') await this.soltarMusica(p.music.key);
+    this.fotos.notify('place', id, user);
+    return { ok: true };
+  }
+
+  // ===================== linha do tempo =====================
+
+  private momentOut(m: NosMoment, map: Fotos) {
+    return {
+      id: m.id,
+      month: m.month,
+      day: m.day,
+      title: m.title,
+      text: m.text,
+      photos: fotosDe(m.photoIds, map),
+      placeId: m.placeId,
+      createdBy: m.createdBy,
+      createdAt: m.createdAt,
+      updatedAt: m.updatedAt,
+    };
+  }
+
+  private async momentFull(m: NosMoment) {
+    return this.momentOut(m, await this.fotos.load(m.photoIds));
+  }
+
+  async timeline() {
+    const rows = await this.moments
+      .createQueryBuilder('m')
+      .orderBy('m.month', 'ASC')
+      .addOrderBy('m.day', 'ASC', 'NULLS FIRST')
+      .addOrderBy('m.createdAt', 'ASC')
+      .getMany();
+    const map = await this.fotos.load(rows.flatMap((m) => m.photoIds));
+    return { moments: rows.map((m) => this.momentOut(m, map)) };
+  }
+
+  async createMoment(user: ChatUserId, body: any) {
+    const clientId = body?.clientId;
+    if (!validClientId(clientId)) throw bad('clientId inválido');
+    const dup = await this.moments.findOneBy({ clientId });
+    if (dup) return { moment: await this.momentFull(dup) };
+
+    const month = mes(body?.month);
+    const data = {
+      clientId,
+      month,
+      day: dia(body?.day, month),
+      title: texto(body?.title, 'title', TITULO_MAX, true),
+      text: texto(body?.text, 'text', TEXTO_MAX),
+      photoIds: await this.fotosOk(body?.photoIds),
+      placeId: await this.placeOk(body?.placeId),
+      createdBy: user,
+    };
+    let m: NosMoment;
+    try {
+      m = await this.moments.save(this.moments.create(data));
+    } catch (e) {
+      if (!isUniqueViolation(e)) throw e;
+      m = await this.moments.findOneBy({ clientId });
+    }
+    this.fotos.notify('moment', m.id, user);
+    return { moment: await this.momentFull(m) };
+  }
+
+  async updateMoment(user: ChatUserId, id: string, body: any) {
+    const m = await this.moments.findOneBy({ id });
+    if (!m) throw new NotFoundException('momento não encontrado');
+    if (tem(body, 'month')) m.month = mes(body.month);
+    if (tem(body, 'day')) m.day = dia(body.day, m.month);
+    else if (m.day != null) m.day = dia(m.day, m.month); // mudou o mês: o dia ainda cabe?
+    if (tem(body, 'title')) m.title = texto(body.title, 'title', TITULO_MAX, true);
+    if (tem(body, 'text')) m.text = texto(body.text, 'text', TEXTO_MAX);
+    if (tem(body, 'photoIds')) m.photoIds = await this.fotosOk(body.photoIds);
+    if (tem(body, 'placeId')) m.placeId = await this.placeOk(body.placeId);
+    const saved = await this.moments.save(m);
+    this.fotos.notify('moment', id, user);
+    return { moment: await this.momentFull(saved) };
+  }
+
+  async deleteMoment(user: ChatUserId, id: string) {
+    const r = await this.moments.delete({ id });
+    if (!r.affected) throw new NotFoundException('momento não encontrado');
+    this.fotos.notify('moment', id, user);
+    return { ok: true };
+  }
+
+  // ===================== sonhos =====================
+
+  private dreamOut(d: NosDream, map: Fotos) {
+    return {
+      id: d.id,
+      title: d.title,
+      text: d.text,
+      emoji: d.emoji,
+      done: d.done,
+      doneAt: d.doneAt,
+      photos: fotosDe(d.photoIds, map),
+      placeId: d.placeId,
+      createdBy: d.createdBy,
+      createdAt: d.createdAt,
+    };
+  }
+
+  private async dreamFull(d: NosDream) {
+    return this.dreamOut(d, await this.fotos.load(d.photoIds));
+  }
+
+  async listDreams() {
+    const rows = await this.dreams.find({ order: { createdAt: 'ASC' } });
+    const map = await this.fotos.load(rows.flatMap((d) => d.photoIds));
+    return { dreams: rows.map((d) => this.dreamOut(d, map)) };
+  }
+
+  async createDream(user: ChatUserId, body: any) {
+    const clientId = body?.clientId;
+    if (!validClientId(clientId)) throw bad('clientId inválido');
+    const dup = await this.dreams.findOneBy({ clientId });
+    if (dup) return { dream: await this.dreamFull(dup) };
+    const data = {
+      clientId,
+      title: texto(body?.title, 'title', TITULO_MAX, true),
+      text: texto(body?.text, 'text', TEXTO_MAX),
+      emoji: emoji(body?.emoji),
+      photoIds: await this.fotosOk(body?.photoIds),
+      placeId: await this.placeOk(body?.placeId),
+      createdBy: user,
+    };
+    let d: NosDream;
+    try {
+      d = await this.dreams.save(this.dreams.create(data));
+    } catch (e) {
+      if (!isUniqueViolation(e)) throw e;
+      d = await this.dreams.findOneBy({ clientId });
+    }
+    this.fotos.notify('dream', d.id, user);
+    return { dream: await this.dreamFull(d) };
+  }
+
+  private async getDream(id: string) {
+    const d = await this.dreams.findOneBy({ id });
+    if (!d) throw new NotFoundException('sonho não encontrado');
+    return d;
+  }
+
+  async updateDream(user: ChatUserId, id: string, body: any) {
+    const d = await this.getDream(id);
+    if (tem(body, 'title')) d.title = texto(body.title, 'title', TITULO_MAX, true);
+    if (tem(body, 'text')) d.text = texto(body.text, 'text', TEXTO_MAX);
+    if (tem(body, 'emoji')) d.emoji = emoji(body.emoji);
+    if (tem(body, 'photoIds')) d.photoIds = await this.fotosOk(body.photoIds);
+    if (tem(body, 'placeId')) d.placeId = await this.placeOk(body.placeId);
+    // done: true pelo PUT = mesmo que /done; false desmarca (o momento criado fica na linha do tempo)
+    if (tem(body, 'done') && body.done === true && !d.done) {
+      await this.dreams.save(d);
+      return { dream: (await this.doneDream(user, id, {})).dream };
+    }
+    if (tem(body, 'done') && body.done === false) {
+      d.done = false;
+      d.doneAt = null;
+    }
+    const saved = await this.dreams.save(d);
+    this.fotos.notify('dream', id, user);
+    return { dream: await this.dreamFull(saved) };
+  }
+
+  async deleteDream(user: ChatUserId, id: string) {
+    const r = await this.dreams.delete({ id });
+    if (!r.affected) throw new NotFoundException('sonho não encontrado');
+    this.fotos.notify('dream', id, user);
+    return { ok: true };
+  }
+
+  // cumpriu: marca e cria (ou atualiza) o momento do mês de doneAt
+  async doneDream(user: ChatUserId, id: string, body: any) {
+    const d = await this.getDream(id);
+    if (tem(body, 'photoIds')) d.photoIds = await this.fotosOk(body.photoIds);
+    if (tem(body, 'placeId')) d.placeId = await this.placeOk(body.placeId);
+    d.doneAt = dataIso(body?.doneAt, 'doneAt') ?? d.doneAt ?? new Date();
+    d.done = true;
+    const { month, day } = mesDiaSP(d.doneAt);
+    const clientId = `sonho_${d.id}`;
+
+    const moment = await this.db.transaction(async (m) => {
+      await m.getRepository(NosDream).save(d);
+      const repo = m.getRepository(NosMoment);
+      const mo = (await repo.findOneBy({ clientId })) ?? repo.create({ clientId, createdBy: user });
+      Object.assign(mo, { month, day, title: d.title, text: d.text, photoIds: d.photoIds, placeId: d.placeId });
+      return repo.save(mo);
+    });
+    this.fotos.notify('dream', d.id, user);
+    this.fotos.notify('moment', moment.id, user);
+    const map = await this.fotos.load(d.photoIds);
+    return { dream: this.dreamOut(d, map), moment: this.momentOut(moment, map) };
+  }
+
+  // ===================== cartas =====================
+
+  // texto: sempre para o autor; para o destinatário só depois de aberta
+  private letterOut(l: NosLetter, viewer: ChatUserId) {
+    return {
+      id: l.id,
+      from: l.fromUser,
+      to: l.toUser,
+      when: l.when,
+      whenText: l.whenText,
+      title: l.title,
+      text: l.fromUser === viewer || l.openedAt ? l.text : null,
+      openedAt: l.openedAt,
+      createdAt: l.createdAt,
+    };
+  }
+
+  async listLetters(user: ChatUserId) {
+    const [para, minhas] = await Promise.all([
+      this.letters.find({ where: { toUser: user }, order: { createdAt: 'DESC' } }),
+      this.letters.find({ where: { fromUser: user }, order: { createdAt: 'DESC' } }),
+    ]);
+    return { para_mim: para.map((l) => this.letterOut(l, user)), minhas: minhas.map((l) => this.letterOut(l, user)) };
+  }
+
+  private quando(v: unknown): LetterWhen {
+    if (!LETTER_WHEN.includes(v as LetterWhen)) throw bad(`when precisa ser um de: ${LETTER_WHEN.join(', ')}`);
+    return v as LetterWhen;
+  }
+
+  async createLetter(user: ChatUserId, body: any) {
+    const clientId = body?.clientId;
+    if (!validClientId(clientId)) throw bad('clientId inválido');
+    const dup = await this.letters.findOneBy({ clientId });
+    if (dup) {
+      if (dup.fromUser !== user) throw bad('clientId já usado');
+      return { letter: this.letterOut(dup, user) };
+    }
+    const data = {
+      clientId,
+      fromUser: user,
+      toUser: otherUser(user),
+      when: this.quando(body?.when),
+      whenText: texto(body?.whenText, 'whenText', TITULO_MAX),
+      title: texto(body?.title, 'title', TITULO_MAX, true),
+      text: texto(body?.text, 'text', TEXTO_MAX, true),
+    };
+    let l: NosLetter;
+    try {
+      l = await this.letters.save(this.letters.create(data));
+    } catch (e) {
+      if (!isUniqueViolation(e)) throw e;
+      l = await this.letters.findOneBy({ clientId });
+    }
+    this.fotos.notify('letter', l.id, user);
+    return { letter: this.letterOut(l, user) };
+  }
+
+  private async getLetter(id: string) {
+    const l = await this.letters.findOneBy({ id });
+    if (!l) throw new NotFoundException('carta não encontrada');
+    return l;
+  }
+
+  async openLetter(user: ChatUserId, id: string) {
+    const l = await this.getLetter(id);
+    if (l.toUser !== user) throw new ForbiddenException('Só quem recebeu pode abrir a carta');
+    if (!l.openedAt) {
+      // atômico: abrir em dois aparelhos ao mesmo tempo avisa uma vez só
+      const r = await this.letters.update({ id, openedAt: IsNull() }, { openedAt: new Date() });
+      if (r.affected) {
+        void this.push.notifyText(l.fromUser as ChatUserId, {
+          title: CHAT_USERS[user].name,
+          body: `${CHAT_USERS[user].name} abriu sua carta 💌 "${l.title.slice(0, 80)}"`,
+          tag: `carta-${l.id}`,
+          url: '/',
+        });
+        this.fotos.notify('letter', id, user);
+      }
+    }
+    return { letter: this.letterOut(await this.getLetter(id), user) };
+  }
+
+  private async letterDoAutor(user: ChatUserId, id: string) {
+    const l = await this.getLetter(id);
+    if (l.fromUser !== user) throw new ForbiddenException('Só quem escreveu pode mudar a carta');
+    if (l.openedAt) throw new ConflictException('A carta já foi aberta: não dá mais para mudar');
+    return l;
+  }
+
+  async updateLetter(user: ChatUserId, id: string, body: any) {
+    const l = await this.letterDoAutor(user, id);
+    if (tem(body, 'when')) l.when = this.quando(body.when);
+    if (tem(body, 'whenText')) l.whenText = texto(body.whenText, 'whenText', TITULO_MAX);
+    if (tem(body, 'title')) l.title = texto(body.title, 'title', TITULO_MAX, true);
+    if (tem(body, 'text')) l.text = texto(body.text, 'text', TEXTO_MAX, true);
+    // só grava se continuar fechada (ela pode ter aberto no meio)
+    const r = await this.letters.update(
+      { id, openedAt: IsNull() },
+      { when: l.when, whenText: l.whenText, title: l.title, text: l.text },
+    );
+    if (!r.affected) throw new ConflictException('A carta já foi aberta: não dá mais para mudar');
+    this.fotos.notify('letter', id, user);
+    return { letter: this.letterOut(await this.getLetter(id), user) };
+  }
+
+  async deleteLetter(user: ChatUserId, id: string) {
+    await this.letterDoAutor(user, id);
+    const r = await this.letters.delete({ id, openedAt: IsNull() });
+    if (!r.affected) throw new ConflictException('A carta já foi aberta: não dá mais para apagar');
+    this.fotos.notify('letter', id, user);
+    return { ok: true };
+  }
+
+  // ===================== datas =====================
+
+  private dateOut(d: NosDate) {
+    return { id: d.id, title: d.title, date: d.date, kind: d.kind, yearly: d.yearly, emoji: d.emoji, createdBy: d.createdBy };
+  }
+
+  async listDates(user: ChatUserId) {
+    if ((await this.dates.count()) === 0) {
+      // ON CONFLICT: dois GETs ao mesmo tempo não duplicam a semente
+      await this.dates
+        .createQueryBuilder()
+        .insert()
+        .into(NosDate)
+        .values(SEMENTE.map((s) => ({ ...s, createdBy: user })))
+        .orIgnore()
+        .execute();
+    }
+    const rows = await this.dates.find({ order: { date: 'ASC', createdAt: 'ASC' } });
+    return { dates: rows.map((d) => this.dateOut(d)) };
+  }
+
+  private tipo(v: unknown): DateKind {
+    if (v == null || v === '') return 'outro';
+    if (!DATE_KINDS.includes(v as DateKind)) throw bad(`kind precisa ser um de: ${DATE_KINDS.join(', ')}`);
+    return v as DateKind;
+  }
+
+  async createDate(user: ChatUserId, body: any) {
+    let clientId: string | null = null;
+    if (body?.clientId != null) {
+      if (!validClientId(body.clientId)) throw bad('clientId inválido');
+      clientId = body.clientId;
+      const dup = await this.dates.findOneBy({ clientId });
+      if (dup) return { date: this.dateOut(dup) };
+    }
+    const kind = this.tipo(body?.kind);
+    const data = {
+      clientId,
+      title: texto(body?.title, 'title', TITULO_MAX, true),
+      date: diaIso(body?.date),
+      kind,
+      yearly: typeof body?.yearly === 'boolean' ? body.yearly : kind !== 'outro',
+      emoji: emoji(body?.emoji),
+      createdBy: user,
+    };
+    let d: NosDate;
+    try {
+      d = await this.dates.save(this.dates.create(data));
+    } catch (e) {
+      if (!isUniqueViolation(e) || !clientId) throw e;
+      d = await this.dates.findOneBy({ clientId });
+    }
+    this.fotos.notify('date', d.id, user);
+    return { date: this.dateOut(d) };
+  }
+
+  async updateDate(user: ChatUserId, id: string, body: any) {
+    const d = await this.dates.findOneBy({ id });
+    if (!d) throw new NotFoundException('data não encontrada');
+    if (tem(body, 'title')) d.title = texto(body.title, 'title', TITULO_MAX, true);
+    if (tem(body, 'date')) d.date = diaIso(body.date);
+    if (tem(body, 'kind')) d.kind = this.tipo(body.kind);
+    if (tem(body, 'yearly')) {
+      if (typeof body.yearly !== 'boolean') throw bad('yearly precisa ser true/false');
+      d.yearly = body.yearly;
+    }
+    if (tem(body, 'emoji')) d.emoji = emoji(body.emoji);
+    const saved = await this.dates.save(d);
+    this.fotos.notify('date', id, user);
+    return { date: this.dateOut(saved) };
+  }
+
+  async deleteDate(user: ChatUserId, id: string) {
+    const r = await this.dates.delete({ id });
+    if (!r.affected) throw new NotFoundException('data não encontrada');
+    this.fotos.notify('date', id, user);
+    return { ok: true };
+  }
+}

@@ -70,17 +70,22 @@ export class ChatPushService {
 
   // manda pra todos os aparelhos do destinatário; nunca lança
   async notify(to: ChatUserId, msg: Message) {
+    const text = (msg.text ?? '').trim();
+    const body = msg.type === 'text' ? text.slice(0, 140) : text ? `${BODY_BY_TYPE[msg.type]}: ${text.slice(0, 120)}` : BODY_BY_TYPE[msg.type];
+    return this.notifyText(to, {
+      title: CHAT_USERS[msg.author as ChatUserId]?.name ?? 'Chat',
+      body: body || 'Nova mensagem',
+      tag: 'chat',
+      url: '/chat/',
+    });
+  }
+
+  // aviso qualquer (ex.: carta aberta no Nós); nunca lança
+  async notifyText(to: ChatUserId, note: { title: string; body: string; tag: string; url: string }) {
     try {
       const subs = await this.subs.findBy({ user: to });
       if (!subs.length) return;
-      const text = (msg.text ?? '').trim();
-      const body = msg.type === 'text' ? text.slice(0, 140) : text ? `${BODY_BY_TYPE[msg.type]}: ${text.slice(0, 120)}` : BODY_BY_TYPE[msg.type];
-      const payload = JSON.stringify({
-        title: CHAT_USERS[msg.author as ChatUserId]?.name ?? 'Chat',
-        body: body || 'Nova mensagem',
-        tag: 'chat',
-        url: '/chat/',
-      });
+      const payload = JSON.stringify(note);
       await Promise.all(
         subs.map((s) =>
           webpush

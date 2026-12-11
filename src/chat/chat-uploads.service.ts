@@ -38,7 +38,10 @@ export class ChatUploadsService {
     const [mine, active, waiting] = await Promise.all([
       this.sum(`"user" = $1 AND created_at > $2 AND key <> $3`, [user, since, key]),
       this.db
-        .query(`SELECT COALESCE(SUM(media_size), 0) AS n FROM chat_messages WHERE media_key IS NOT NULL AND media_expired = false`)
+        .query(
+          `SELECT (SELECT COALESCE(SUM(media_size), 0) FROM chat_messages WHERE media_key IS NOT NULL AND media_expired = false)
+                + (SELECT COALESCE(SUM(size), 0) FROM nos_photos) AS n`,
+        )
         .then((r) => Number(r[0]?.n ?? 0)),
       // pedidos ainda não usados nem apagados (os usados no chat já entram em `active`)
       this.sum(`confirmed_at IS NULL AND cleaned_at IS NULL AND created_at > $1 AND key <> $2`, [since, key]),
@@ -74,7 +77,9 @@ export class ChatUploadsService {
     const r = await this.db.query(
       `SELECT EXISTS (SELECT 1 FROM chat_messages WHERE media_key = $1)
            OR EXISTS (SELECT 1 FROM book_notes WHERE photo_key = $1)
-           OR EXISTS (SELECT 1 FROM chat_users WHERE avatar_key = $1) AS used`,
+           OR EXISTS (SELECT 1 FROM chat_users WHERE avatar_key = $1)
+           OR EXISTS (SELECT 1 FROM nos_photos WHERE key = $1)
+           OR EXISTS (SELECT 1 FROM nos_places WHERE music->>'key' = $1) AS used`,
       [key],
     );
     return !!r[0]?.used;
