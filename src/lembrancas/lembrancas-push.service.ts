@@ -49,7 +49,7 @@ export class LembrancasPushService implements OnApplicationBootstrap {
     try {
       await this.nesteDiaPush(dia);
       for (const a of await this.capsulas.avisarAbertas()) {
-        this.enviar(a.to, { title: 'Cápsula do tempo 🕰️', body: a.body, tag: 'capsula', url: '/chat/lembrancas/?aba=capsulas' });
+        this.enviar(a.to, { title: 'Cápsula do tempo 🕰️', body: a.body, tag: 'capsula', url: '/?aba=lembrancas' });
       }
     } catch (e) {
       this.log.warn(`push das lembranças falhou: ${(e as Error).message}`);
@@ -72,7 +72,7 @@ export class LembrancasPushService implements OnApplicationBootstrap {
         ),
       ).length;
       if (ganhou && texto) {
-        this.enviar(u, { title: 'Neste dia 🕰️', body: texto, tag: `neste-dia-${dia}`, url: '/chat/lembrancas/' });
+        this.enviar(u, { title: 'Neste dia 🕰️', body: texto, tag: `neste-dia-${dia}`, url: '/?aba=lembrancas' });
       }
     }
   }
